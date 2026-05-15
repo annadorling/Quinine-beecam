@@ -1,0 +1,3030 @@
+---
+title: "Chapter 3"
+author: "Anna Dorling"
+date: '2025-04-30'
+output: html_document
+---
+
+# Contents
+************************************************************
+**CONTENTS**
+- 1. Data importing and reshaping/cleaning
+- 2. Extracting information about feeding behaviour and creating datasets
+- 3. Adding velocities of proboscis movements
+- 4. Labelling sips
+- 5. Importing blinds and labelling solution in dataframes
+- 6. Group cumulative feeding curves
+- 7. Per bee cumulative feeding curves
+- 8. Cumulative end totals
+- 9. PIs
+- 10. Experience saturation point curves
+- 11. Group PI evolution over time
+- 12. Other feeding behaviours
+- 13. Individual PIs over time
+
+************************************************************
+
+# 1. Data importing and cleaning 
+
+Load libraries
+```{r}
+library(ggplot2)
+library(stringr)
+library(lubridate)
+library(tidyverse)
+library(plyr)
+library(gridExtra)
+library(patchwork)
+library(dplyr)
+library(glmmTMB)
+library(lme4)
+library(emmeans)
+library(tidyr)
+library(purrr)
+library(tibble)
+library(lmerTest)
+library(DHARMa)
+```
+
+Import quinine data
+```{r}
+data <- read.csv("proboscis_data_quinine.csv")
+```
+
+Extract time information from the time_in_experiment variable (python output format includes 'days', which is not easily manoeuvrable in R)
+```{r}
+# Create a new vector to store modified strings
+characters.wanted.default <- 8:17 # Default for "0 days" (e want just the time bit, not the "0 days " bit)
+characters.wanted.minus1 <- 10:19 # For "-1 days +"
+strings_to_change <- data$Time_in_experiment
+
+# Dynamically determine the indices for each string
+new_strings <- sapply(strings_to_change, function(x) {
+  if (startsWith(x, "-1 days +")) {
+    # Use indices for "-1 days +" case
+    characters.wanted <- characters.wanted.minus1
+  } else {
+    # Use default indices
+    characters.wanted <- characters.wanted.default
+  }
+  # Extract the time portion of the string
+  paste(strsplit(x, '')[[1]][characters.wanted], collapse = '')
+})
+
+# Remove NA or invalid characters
+new_strings2 <- str_replace_all(new_strings, "([NANA])", "")
+
+# Save timestamps as a new variable in the data frame
+data$Plot_time <- new_strings2
+
+head(data)
+```
+
+Create other time variables that are more tractable for analysis
+```{r}
+#Change plot_time to a format that can be compared
+data <- dplyr::mutate(data,
+                    Num_time = lubridate::hms(Plot_time), #Transform the character time vector into a period object that can be used for calculations
+                    Time_min = as.numeric(Num_time)/60) #Create a 'minutes into experiment' variable
+data$Time_hour = data$Time_min/60 #Do the same as above but for hours, for 24h recording (pilot was shorter so only needed mins)
+#head(data)
+
+data <- data %>%
+  arrange(Round, RPi, Time_min) %>%
+  mutate(Video = factor(Video, levels = unique(Video))) %>%  # Reset factor levels based on new order
+  mutate(Video_index = as.numeric(Video)) %>%  # Convert to numeric
+  arrange(Round, RPi, Video_index, Frame)
+```
+
+Reorder the variables
+```{r}
+data <- data %>% dplyr::select(Round, RPi, Tube, Video_index, Frame, Time_min, Behaviour, everything())
+```
+
+
+```{r}
+#If there are, uncomment this to remove them (and comment bottom line):
+#data_no_na <- data %>% na.omit() #For some reason there were a load of NAs at the bottom of the round 1 pilot dataset (I think because the rbind didn't work when I combined round 1a and 1b)
+#If there are no nas (as with these data):
+data_no_na <- data
+```
+
+Reorganise RPi variable (from character string to numeric)
+```{r}
+#Change character RPi variable to a factor
+data_no_na$RPi <- as.factor(data_no_na$RPi)
+levels(data_no_na$RPi)
+```
+
+Extract numbers from RPi string variable
+```{r}
+#Extract the number from the factor names
+#Rename the RPi factor values. If it ends in '_', use the 4th character, else use the 4th and 5th
+current_levels <- levels(data_no_na$RPi)
+# Define a function to rename levels based on the condition
+rename_levels <- function(level) {
+  if (grepl("_$", level)) {
+    # If the level ends with '_', get the 4th character
+    return(substr(level, 4, 4))
+  } else {
+    # Otherwise, get the 4th and 5th characters
+    return(substr(level, 4, 5))
+  }
+}
+# Apply the renaming function to each level
+new_levels <- sapply(current_levels, rename_levels)
+#print(new_levels)
+# Assign the new levels to the factor
+levels(data_no_na$RPi) <- new_levels
+levels(data_no_na$RPi)
+```
+
+*************************************
+
+
+# 2a. Find and label bouts of activity 
+
+Order the data and convert video variable to factor
+```{r}
+# Order the dataframe by RPi, Num_time, and Value
+ordered_data <- data_no_na #Already ordered further up
+
+ordered_data$Video <- as.factor(ordered_data$Video)
+```
+
+Segment all of this info into bouts
+
+Start by comparing timestamps between frames. If greater than x seconds, label as belonging to a new activity bout
+```{r}
+TIME_GAP <- 2.9 #Max number of seconds between food contact frames before new bout started
+# Calculate time difference in seconds and create bout numbers (w 0.2s resolution)
+labelled_data <- ordered_data %>%
+  group_by(Video_index) %>%
+  dplyr::mutate(
+    # Time difference in seconds since the previous frame (keeping decimal precision)
+    mins_since_prev_frame = (Time_min - lag(Time_min, default = first(Time_min))),
+    # Create a new bout when the time gap exceeds 1 second
+    Activity_bout_number = cumsum(ifelse(is.na(mins_since_prev_frame) | mins_since_prev_frame > (TIME_GAP/60), 1, 0)) #first one here
+  ) %>%
+  ungroup()
+
+#Move bout number over to the left with the rest of the variables that are important for navigating the data
+labelled_data <- labelled_data %>% dplyr::select(Round, RPi, Tube, Video_index, Frame, Activity_bout_number, Time_min, Behaviour, everything())
+```
+
+Group bouts with the same number and label their start and end frames (if only single frame bout, only start_frame will be annotated)
+```{r}
+# Step 2: Label Start and End Bouts
+labelled_data <- labelled_data %>%
+  group_by(Video, Activity_bout_number) %>%
+  dplyr::mutate(
+    Activity_bout_status = case_when(
+      row_number() == 1 ~ "Start_bout",  # First frame in the bout
+      row_number() == n() ~ "End_bout",  # Last frame in the bout
+      TRUE ~ "0"                        # Intermediate frames
+    )
+  ) %>%
+  ungroup()
+```
+
+Compare numbers of start and end activity bouts ('activity bouts' being any activity, inc Prob_out)
+```{r}
+# Step 3: Validate the output
+Activity_bout_summary <- labelled_data %>%
+ # group_by(Video_index) %>%
+  dplyr::summarise(
+    total_start_bouts = sum(Activity_bout_status == "Start_bout"),
+    total_end_bouts = sum(Activity_bout_status == "End_bout"),
+    unmatched_start = total_start_bouts - total_end_bouts
+  )
+
+print(Activity_bout_summary)
+```
+
+Remove individual frames
+```{r}
+# Remove single-frame bouts
+labelled_data <- labelled_data %>%
+  group_by(Video_index, Activity_bout_number) %>%
+  dplyr::mutate(Bout_size = n()) %>%  # Count the number of frames in each bout
+  ungroup() %>%
+  filter(Bout_size > 1) %>%  # Retain only bouts with more than x frames (i.e. 1s or more)
+  dplyr::select(-Bout_size)  # Remove the helper column for clarity
+```
+
+
+```{r}
+# Step 3: Validate the output
+Activity_bout_summary <- labelled_data %>%
+#  dplyr::group_by(Video_index) %>%
+  dplyr::summarise(
+    total_start_bouts = sum(Activity_bout_status == "Start_bout"),
+    total_end_bouts = sum(Activity_bout_status == "End_bout"),
+    unmatched_start = total_start_bouts - total_end_bouts
+  )
+print(Activity_bout_summary)
+```
+
+Create new variable to number the activity bouts (of 2+ frames) uniquely (within videos)
+```{r}
+# Create a unique bout identifier across all videos
+ordered_activity_data_filtered_endbouts <- labelled_data %>%
+  dplyr::group_by(Video_index, Activity_bout_number) %>% #Group by activity bout within video
+  dplyr::mutate(Activity_bout_ID = cur_group_id()) %>% 
+  dplyr::ungroup()
+
+ordered_activity_data_filtered_endbouts <- ordered_activity_data_filtered_endbouts %>% dplyr::select(Round, RPi, Tube, Video_index, Frame, Activity_bout_status, Time_min, Behaviour, Activity_bout_number, Activity_bout_ID, everything())
+```
+
+
+# 2b. Find and label drinking bouts (tube_prob present and tip of the proboscis present)
+
+```{r}
+DRINKING_BOUT_THRESHOLD <- 0.9 #If more than x seconds of no drinking behaviour, start a new feeding bout
+```
+
+Select only frames where proboscis in feeder and tip visible
+```{r}
+#Isolate drinking data
+drinking_data <- ordered_activity_data_filtered_endbouts %>% 
+  filter(Behaviour == "Drinking" & Tube_prob_likelihood > DRINKING_BOUT_THRESHOLD & End_prob_likelihood > DRINKING_BOUT_THRESHOLD)
+```
+
+Assign bout numbers
+```{r}
+# Step 1: Assign bout numbers
+ordered_drinking_data <- drinking_data %>%
+  #arrange(Video_index, Frame) %>% #ALREADY ARRANGED
+  dplyr::group_by(Video_index) %>%
+  dplyr::mutate(
+    # Time difference in seconds since the previous frame
+    secs_since_prev_frame = (Time_min - lag(Time_min, default = first(Time_min))) * 60,
+    # Create a new bout when the time gap exceeds 1 seconds
+    Drinking_bout_number = cumsum(ifelse(is.na(secs_since_prev_frame) | secs_since_prev_frame > DRINKING_BOUT_THRESHOLD, 1, 0)) #Modify first of the three numbers to change the threshold (s)
+  ) %>%
+  ungroup()
+
+#Reorder variables
+ordered_drinking_data <- ordered_drinking_data %>% select(Round, RPi, Tube, Video_index, Frame, secs_since_prev_frame, Drinking_bout_number, Behaviour, Plot_time, everything())
+
+
+# Step 2: Label Start and End Bouts
+ordered_drinking_data <- ordered_drinking_data %>%
+  group_by(Video_index, Drinking_bout_number) %>%
+  dplyr::mutate(
+    Drinking_bout_state = case_when(
+      row_number() == 1 ~ "Start_drinking_bout",  # First frame in the bout
+      row_number() == n() ~ "End_drinking_bout",  # Last frame in the bout
+      TRUE ~ "0"                        # Intermediate frames
+    )
+  ) %>%
+  ungroup()
+
+ordered_drinking_data <- ordered_drinking_data %>% select(Round, RPi, Tube, Video_index, Frame, secs_since_prev_frame, Drinking_bout_state, Drinking_bout_number, Behaviour, Plot_time, everything())
+```
+
+```{r}
+# Check counts of 'Start_bout' and 'End_bout'
+table(ordered_drinking_data$Drinking_bout_state)
+```
+
+```{r}
+# Remove single-frame bouts
+ordered_drinking_data <- ordered_drinking_data %>%
+  dplyr::arrange(Video_index, Frame) %>%
+  dplyr::group_by(Video_index, Drinking_bout_number) %>%
+  dplyr::mutate(Drinking_bout_size = n()) %>%  # Count the number of frames in each bout
+  ungroup() %>%
+  dplyr::filter(Drinking_bout_size > 1) #%>%  # Retain only bouts with more than two frames
+  #select(-Bout_size)  # Option to remove the helper column for clarity
+
+# Check counts of 'Start_bout' and 'End_bout' to verify they are now balanced
+table(ordered_drinking_data$Drinking_bout_state)
+```
+
+
+
+```{r}
+# Create a unique drinking bout identifier across all videos
+ordered_drinking_data <- ordered_drinking_data %>%
+ # arrange(Video_index, Frame) %>%
+  dplyr::group_by(Video_index, Drinking_bout_number) %>% #Group drinking bouts within each video
+  dplyr::mutate(Global_drinking_bout_number = cur_group_id()) %>% #Number them
+  ungroup()
+
+ordered_drinking_data$Drinking_bout_number <- ordered_drinking_data$Drinking_bout_number + 1 #Make it start from 1 instead of 0
+
+#Reorder variables
+ordered_drinking_data <- ordered_drinking_data %>% dplyr::select(Round, RPi, Tube, Video_index, Frame, Plot_time, secs_since_prev_frame, Drinking_bout_state, Drinking_bout_number, Global_drinking_bout_number, Behaviour, everything())
+```
+
+# 3. Add velocities 
+
+```{r}
+#Create columns
+ordered_drinking_data_velocities <- ordered_drinking_data %>%
+  dplyr::arrange(Frame) %>% #Order by frame
+  dplyr::arrange(Global_drinking_bout_number) %>%
+  dplyr::group_by(Global_drinking_bout_number) %>% # Group by bout
+ #Create new columns (vx and vy)
+  dplyr::mutate(vx = "") %>% # Create an incremental bout number per bee
+  dplyr::mutate(vy = "") %>%
+  ungroup()
+
+ordered_drinking_data_velocities <- ordered_drinking_data_velocities %>%
+  dplyr::arrange(Frame) %>% 
+  dplyr::arrange(Global_drinking_bout_number) %>%  # Ensure correct ordering
+  dplyr::group_by(Global_drinking_bout_number) %>%  # Group by bout
+  dplyr::mutate(vy = ifelse(Drinking_bout_state == "Start_drinking_bout", NA,
+                      ifelse(Frame - lag(Frame) > 1,
+                             (End_prob_y - lag(End_prob_y))/(Frame - lag(Frame)),
+                             End_prob_y - lag(End_prob_y)))) %>% 
+  ungroup()
+
+ordered_drinking_data_velocities$vertical_motion <- sqrt((ordered_drinking_data_velocities$vy)^2)
+```
+
+```{r}
+ordered_drinking_data <- ordered_drinking_data_velocities
+```
+
+```{r}
+average_velocities <- ordered_drinking_data_velocities %>%
+  dplyr::group_by(Global_drinking_bout_number) %>%  # Group by drinking episode
+  dplyr::summarize(av_vertical_motion = mean(vertical_motion, na.rm = TRUE),
+                   Round = first(Round),
+                   RPi = first(RPi),
+                   Tube = first(Tube),
+                   Start_time_min = first(Time_min),
+                   End_time_min = last(Time_min),
+                   duration_secs = (End_time_min - Start_time_min)*60)  # Compute average per bout
+
+# Reassign the Tube variable
+average_velocities$Tube <- factor(ifelse(average_velocities$Tube == "left", "L",
+                         ifelse(average_velocities$Tube == "right", "R", NA)))
+```
+
+# 4. Label sips (bursts) within drinking bouts 
+
+```{r}
+ordered_drinking_data_velocities_sips <- ordered_drinking_data_velocities %>%
+  dplyr::group_by(Global_drinking_bout_number) %>%
+  dplyr::mutate(
+    sip = {
+      streak_sum <- 0
+      in_sip <- FALSE
+      sip_flag <- rep(0, n())
+      
+      for (i in seq_along(vy)) {
+        if (is.na(vy[i])) {
+          streak_sum <- 0
+          in_sip <- FALSE
+          sip_flag[i] <- 0
+        } else if (vy[i] < 0) {
+          streak_sum <- streak_sum + vy[i]
+          if (!in_sip && streak_sum <= -35) {
+            sip_flag[i] <- 1
+            in_sip <- TRUE
+          }
+        } else {
+          streak_sum <- 0
+          in_sip <- FALSE
+        }
+      }
+      sip_flag
+    }
+  ) %>%
+  dplyr::mutate(
+    sip_clean = replace_na(sip, 0),
+    Cumulative_sips_in_drinking_bout = cumsum(sip_clean)
+  ) %>%
+  ungroup()
+```
+
+
+```{r}
+ordered_drinking_data_velocities_sips <- ordered_drinking_data_velocities_sips %>% 
+  dplyr::select(Round, RPi, Tube, Video_index, Frame,
+         secs_since_prev_frame, Drinking_bout_state, Global_drinking_bout_number, sip, sip_clean,
+         everything())
+
+ordered_drinking_data <- ordered_drinking_data_velocities_sips
+```
+
+
+```{r}
+vy_hist <- ggplot(ordered_drinking_data_velocities_sips, aes(x = vy)) + geom_histogram(binwidth = 1, fill = "steelblue") + labs(
+  x = "Vertical displacement of proboscis tip between frames",
+  y = "Count") + theme_minimal() #+ ylim(c(0, 5000))
+
+vy_hist
+```
+
+# 5. Load blinds and use to label data 
+
+```{r}
+blinds <- read.csv("quinine_all_blinds_to_round5.csv")
+
+blinds <- blinds[ , !grepl("X", names(blinds))]
+head(blinds)
+```
+
+```{r}
+#Find the evap entries
+evap_entries <- blinds[which(blinds$RPi == "Evap"),]
+evap_entries
+```
+
+```{r}
+blinds_mapping <- data.frame(blinds$Round, blinds$RPi, blinds$Tube, blinds$Solution, blinds$Notes)
+blinds_mapping <- blinds_mapping[which(blinds_mapping$blinds.RPi != "Evap"),]
+# Reorder the dataframe
+blinds_mapping$blinds.RPi <- as.numeric(blinds_mapping$blinds.RPi)
+ordered_blinds_mapping <- blinds_mapping %>%
+  arrange(blinds.Round, blinds.RPi)
+```
+
+```{r}
+#Rename columns in the blinds dataframe
+names(ordered_blinds_mapping)[names(ordered_blinds_mapping) == "blinds.RPi"] <- "RPi"
+names(ordered_blinds_mapping)[names(ordered_blinds_mapping) == "blinds.Tube"] <- "Tube"
+names(ordered_blinds_mapping)[names(ordered_blinds_mapping) == "blinds.Solution"] <- "Solution"
+names(ordered_blinds_mapping)[names(ordered_blinds_mapping) == "blinds.Round"] <- "Round"
+names(ordered_blinds_mapping)[names(ordered_blinds_mapping) == "blinds.Notes"] <- "Mitigation_info"
+```
+
+```{r}
+ordered_blinds_mapping$Solution <- as.factor(ordered_blinds_mapping$Solution)
+ordered_blinds_mapping$Tube <- as.factor(ordered_blinds_mapping$Tube)
+```
+
+```{r}
+# Filter to include only the rows where Activity_bout is "End_bout"
+ordered_drinking_data_subset <- ordered_drinking_data[ordered_drinking_data$Drinking_bout_state == "End_drinking_bout", ]
+```
+
+## Merge with the drinking data
+
+```{r}
+# Select only the necessary columns
+ordered_drinking_data_subset <- ordered_drinking_data_subset[, c("Global_drinking_bout_number", "RPi", "Round", "Tube", "Plot_time", "Num_time", "Time_min", "Video", "Drinking_bout_number", "Cumulative_sips_in_drinking_bout")]
+```
+
+```{r}
+ordered_blinds_mapping$RPi <- as.factor(ordered_blinds_mapping$RPi)
+ordered_blinds_mapping$Round <- as.factor(ordered_blinds_mapping$Round)
+```
+
+```{r}
+ordered_drinking_data_subset$Round <- as.factor(ordered_drinking_data_subset$Round)
+#Add the solution information
+ordered_drinking_data_subset$Tube <- factor(ifelse(ordered_drinking_data_subset$Tube == "left", "L",
+                         ifelse(ordered_drinking_data_subset$Tube == "right", "R", NA)))
+
+ordered_drinking_data_solution <- merge(
+  ordered_drinking_data_subset,
+  ordered_blinds_mapping,
+  by = c("Round", "RPi", "Tube"),
+  all.x = TRUE
+)
+ordered_drinking_data_solution
+```
+
+
+Boxplots of sip_number and burst_number by solution
+```{r}
+ggplot(aes(x = Solution, y = Cumulative_sips_in_drinking_bout, color = Solution), data = ordered_drinking_data_solution) + geom_point(alpha = 0.5) + theme_bw() + ylab("Number of sips per bout") #NB: the NAs are RPi8 videos - I messed up in the lab when entering solutions in the blinds sheet
+
+hist(ordered_drinking_data_solution[which(ordered_drinking_data_solution$Solution == "S" & ordered_drinking_data_solution$Cumulative_sips_in_drinking_bout<10),]$Cumulative_sips_in_drinking_bout)
+
+hist(ordered_drinking_data_solution[which(ordered_drinking_data_solution$Solution == "Q" & ordered_drinking_data_solution$Cumulative_sips_in_drinking_bout<10),]$Cumulative_sips_in_drinking_bout)
+
+ggplot(ordered_drinking_data_solution[which(ordered_drinking_data_solution$Cumulative_sips_in_drinking_bout >= 5),], aes(x = Cumulative_sips_in_drinking_bout, fill = Solution)) +
+  geom_histogram(position = "dodge", alpha = 0.7, binwidth = 5) +
+  labs(title = "Number of sips per bout", x = "Number of sips", y = "Count") +
+  theme_minimal()
+```
+
+```{r}
+# Calculate the duration of each bout
+All_drinking_bout_durations_ <- ordered_drinking_data %>%
+  dplyr::group_by(Global_drinking_bout_number) %>%
+  dplyr::summarise(duration = max(Time_min) - min(Time_min),
+                   total_sips = max(Cumulative_sips_in_drinking_bout),
+                   av_vertical_motion = mean(vertical_motion, na.rm = TRUE),
+                   mean_inter_sip_interval = {
+  sip_times <- Time_min[sip == 1]*60
+  if(length(sip_times) > 1) {
+    mean(diff(sip_times), na.rm = TRUE)  # convert min to seconds
+  } else {
+    NA_real_
+  }
+},
+                   sip_frequency = ifelse(total_sips > 0, total_sips / (duration * 60), NA)) %>%  # Course measure of av amount of mvt
+  ungroup()
+
+#ISIs of >3-5s likely to be non-sensical (arrived at this by inspecting histograms)
+All_drinking_bout_durations_[which(All_drinking_bout_durations_$mean_inter_sip_interval > 3),]$mean_inter_sip_interval <- NA
+```
+
+
+```{r}
+All_drinking_bout_durations_$seconds_fed <- All_drinking_bout_durations_$duration * 60
+```
+
+MERGE BLINDS with the summary drinking data
+```{r}
+All_drinking_bout_durations_$Tube <- ordered_drinking_data[which(ordered_drinking_data$Drinking_bout_state == "Start_drinking_bout"),]$Tube #Get the relevant tube information to add to the cumulative dataframe
+All_drinking_bout_durations_$Plot_time <- ordered_drinking_data[which(ordered_drinking_data$Drinking_bout_state == "End_drinking_bout"),]$Plot_time #Error arises when I remove the data from the weird RPi and Round combos
+All_drinking_bout_durations_$Num_time <- ordered_drinking_data[which(ordered_drinking_data$Drinking_bout_state == "End_drinking_bout"),]$Num_time
+All_drinking_bout_durations_$Time_min <- ordered_drinking_data[which(ordered_drinking_data$Drinking_bout_state == "End_drinking_bout"),]$Time_min
+All_drinking_bout_durations_$RPi <- ordered_drinking_data[which(ordered_drinking_data$Drinking_bout_state == "Start_drinking_bout"),]$RPi
+All_drinking_bout_durations_$Round <- ordered_drinking_data[which(ordered_drinking_data$Drinking_bout_state == "Start_drinking_bout"),]$Round
+```
+
+```{r}
+# Merge the filtered df2 with df1 by Global_bout_number
+All_drinking_bout_durations_ <- merge(All_drinking_bout_durations_, ordered_drinking_data_subset, by = "Global_drinking_bout_number")
+```
+
+```{r}
+All_drinking_bout_durations_$Tube.y <- NULL  # Remove unwanted duplicate
+All_drinking_bout_durations_$RPi.y <- NULL  # Remove unwanted duplicate
+All_drinking_bout_durations_$Round.y <- NULL  # Remove unwanted duplicate
+All_drinking_bout_durations_$Plot_time.y <- NULL  # Remove unwanted duplicate
+All_drinking_bout_durations_$Num_time.y <- NULL  # Remove unwanted duplicate
+All_drinking_bout_durations_$Time_min.y <- NULL  # Remove unwanted duplicate
+```
+
+```{r}
+# Add an index column to the activity bout durations data to preserve the original order
+All_drinking_bout_durations_$index <- seq_len(nrow(All_drinking_bout_durations_))
+All_drinking_bout_durations_ <- All_drinking_bout_durations_[order(All_drinking_bout_durations_$index), ] # Re-order merged df to match the original order
+#ll_activity_bout_durations_solution$index <- NULL # Remove the index column bc no longer needed
+```
+
+Rename
+```{r}
+#Rename columns in the blinds dataframe
+names(All_drinking_bout_durations_)[names(All_drinking_bout_durations_) == "Tube.x"] <- "Tube"
+names(All_drinking_bout_durations_)[names(All_drinking_bout_durations_) == "Plot_time.x"] <- "Plot_time"
+names(All_drinking_bout_durations_)[names(All_drinking_bout_durations_) == "Num_time.x"] <- "Num_time"
+names(All_drinking_bout_durations_)[names(All_drinking_bout_durations_) == "Time_min.x"] <- "Time_min"
+names(All_drinking_bout_durations_)[names(All_drinking_bout_durations_) == "RPi.x"] <- "RPi"
+names(All_drinking_bout_durations_)[names(All_drinking_bout_durations_) == "Round.x"] <- "Round"
+#names(All_drinking_bout_durations_)[names(All_drinking_bout_durations_) == "Video.x"] <- "Video"
+names(All_drinking_bout_durations_)[names(All_drinking_bout_durations_) == "Burst_number"] <- "Total_bursts"
+names(All_drinking_bout_durations_)[names(All_drinking_bout_durations_) == "Sip_number"] <- "Total_sips"
+```
+
+```{r}
+# Reassign the Tube variable
+All_drinking_bout_durations_$Tube <- factor(ifelse(All_drinking_bout_durations_$Tube == "left", "L",
+                         ifelse(All_drinking_bout_durations_$Tube == "right", "R", NA)))
+# Verify the changes
+table(All_drinking_bout_durations_$Tube)
+```
+
+
+```{r}
+#From checking videos, need to remove round 6 RPi 6
+```
+
+```{r}
+# Ensure the data is sorted correctly
+drinking_data <- All_drinking_bout_durations_ %>%
+  dplyr::filter(!(RPi == 6 & Round == 6)) %>%
+  dplyr::arrange(Round, RPi)
+
+drinking_data <- All_drinking_bout_durations_
+#drinking_data <- drinking_data[which(drinking_data$mean_inter_sip_interval <6),]
+```
+
+
+```{r}
+#Add the solution information
+average_velocities <- merge(
+  average_velocities,
+  ordered_blinds_mapping,
+  by = c("Round", "RPi", "Tube"),
+  all.x = TRUE
+)
+```
+
+Carry over info about tube contents (and mitigation info)
+```{r}
+drinking_data <- All_drinking_bout_durations_ %>%
+  dplyr::arrange(Round, RPi)
+
+#Merge dataframes
+merged_all_drinking_data <- merge(
+  drinking_data,
+  ordered_blinds_mapping,
+  by = c("Round", "RPi", "Tube"),
+  all.x = TRUE)
+```
+
+```{r}
+#Subset only living bees
+drinking_data <- merged_all_drinking_data[which(merged_all_drinking_data$Mitigation_info == ""),]
+
+drinking_data$seconds_fed <- drinking_data$duration * 60
+```
+
+OPPORTUNITY TO REMOVE OUTLIERS HERE
+```{r}
+filtered_drinking_data <- drinking_data
+```
+
+```{r}
+filtered_drinking_data$Solution <- as.factor(filtered_drinking_data$Solution)
+filtered_drinking_data$Time_hrs <- filtered_drinking_data$Time_min/60
+```
+
+# 6. Group cumulative graphs 
+
+```{r}
+# Compute cumulative duration within each RPi/Round/Solution group
+all_drinking_data_cumulative <- filtered_drinking_data %>%
+  dplyr::arrange(Num_time) %>%
+  dplyr::group_by(Solution) %>% ##Treatment, Solution
+  dplyr::mutate(Cumulative_Duration_overall = cumsum(duration),
+                Cumulative_sips_overall = cumsum(if_else(total_sips > 1, total_sips, 0))) %>% # Only include sips > 1
+               # Cumulative_sips_overall = cumsum(total_sips)) %>%
+  ungroup()
+```
+
+```{r}
+new_row_cumulative_S <- tibble(
+  Time_hrs = 0,
+  Time_min = 0,
+  Round = NA,   # Or assign appropriate values to Round, RPi, Tube, etc.
+  RPi = NA,
+  Tube = NA,
+  Global_drinking_bout_number = NA,
+  duration = NA,
+  total_sips = NA,
+  av_vertical_motion = NA,
+  mean_inter_sip_interval = NA,
+  sip_frequency = NA,
+  seconds_fed = NA,
+  Plot_time = NA,
+  Num_time = NA,
+  Video = NA,
+  Drinking_bout_number = NA,
+  Cumulative_sips_in_drinking_bout = NA,
+  index = NA,
+  Solution = "S",
+  Mitigation_info = NA,
+  Cumulative_Duration_overall = 0,
+  Cumulative_sips_overall = 0
+)
+
+new_row_cumulative_Q <- tibble(
+  Round = NA,   # Or assign appropriate values to Round, RPi, Tube, etc.
+  RPi = NA,
+  Tube = NA,
+  Global_drinking_bout_number = NA,
+  duration = NA,
+  total_sips = NA,
+  av_vertical_motion = NA,
+  mean_inter_sip_interval = NA,
+  sip_frequency = NA,
+  seconds_fed = NA,
+  Plot_time = NA,
+  Num_time = NA,
+  Time_min = 0,
+  Video = NA,
+  Drinking_bout_number = NA,
+  Cumulative_sips_in_drinking_bout = NA,
+  index = NA,
+  Solution = "Q",
+  Mitigation_info = NA,
+  Time_hrs = 0,
+  Cumulative_Duration_overall = 0,
+  Cumulative_sips_overall = 0
+)
+
+```
+
+```{r}
+all_drinking_data_cumulative_0 <- bind_rows(new_row_cumulative_S, new_row_cumulative_Q, all_drinking_data_cumulative)
+```
+
+Plot
+```{r}
+cumulative_time_plot <- ggplot(all_drinking_data_cumulative_0, aes(x = Time_hrs, y = Cumulative_Duration_overall, color = Solution)) +
+  geom_line(size = 1) +
+  theme_bw() +  theme(
+   # legend.position = "none",
+    axis.title.x = element_text(size = 10),  # x axis label size
+    axis.title.y = element_text(size = 10),  # y axis label size
+    axis.text.x = element_text(size = 10),
+    axis.text.y = element_text(size = 10),
+    axis.ticks.x = element_blank(),
+    panel.background = element_rect(fill = NA, color = NA),  # Transparent panel background
+    plot.background = element_rect(fill = NA, color = NA),    # Transparent plot background
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold")
+  ) +
+  ylab("Cumulative feeding duration (mins)") +
+  xlab("Time in experiment (hours)") +
+  ggtitle("Pilot") + scale_color_manual(values = c("S" = "#5dade2", "Q" = "#820427"))
+
+cumulative_time_plot
+```
+
+CUMULATIVE NUMBER OF SIPS
+```{r}
+cumulative_sips_plot <- ggplot(all_drinking_data_cumulative_0, aes(x = Time_hrs, y = Cumulative_sips_overall, color = Solution)) +
+  geom_line(size = 1) +
+  theme_bw() +  theme(
+    legend.position = "none",
+    axis.title.x = element_text(size = 10),  
+    axis.title.y = element_text(size = 10),
+    axis.text.x = element_text(size = 10),
+    axis.text.y = element_text(size = 10),
+    panel.background = element_rect(fill = NA, color = NA),  
+    plot.background = element_rect(fill = NA, color = NA),    
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold")
+  ) +
+  ylab("Cumulative number of sips across all bees") +
+  xlab("Time in experiment (hours)") +
+  ggtitle("Pilot") + scale_color_manual(values = c("S" = "#5dade2", "Q" = "#820427")) 
+
+cumulative_sips_plot
+```
+
+Plot sips vs duration feeding
+```{r}
+all_drinking_data_cumulative_0$duration_seconds <- all_drinking_data_cumulative_0$duration*60
+```
+
+# 7. Cumulative per-individual plots 
+
+```{r}
+all_drinking_data_cumulative_0 <- all_drinking_data_cumulative_0 %>%
+  dplyr::mutate(bee_ID = factor(paste(Round, RPi, sep = "_")))
+
+all_drinking_data_cumulative_0 <- all_drinking_data_cumulative_0 %>%
+  arrange(bee_ID, Time_hrs) %>%
+  group_by(bee_ID, Solution) %>% ##If multiple treatments, group by treatment and solution here
+  dplyr::mutate(Cumulative_Duration_overall_bee = cumsum(duration),
+                Cumulative_indiv_duration_sec = cumsum(duration*60),
+                Cumulative_sips_overall_bee = cumsum(total_sips)) %>%
+  ungroup()
+
+
+binned_data_duration <- all_drinking_data_cumulative_0 %>%
+  dplyr::select(bee_ID, Time_hrs, Solution, seconds_fed, sip_frequency, mean_inter_sip_interval, Cumulative_indiv_duration_sec, Cumulative_sips_overall_bee) %>%
+  dplyr::mutate(Time_bin = cut_width(Time_hrs, width = 1, boundary = 0)) %>%
+  dplyr::group_by(Time_bin, bee_ID, Solution) %>%
+  dplyr::summarise(
+    max_total_duration = max(Cumulative_indiv_duration_sec, na.rm = TRUE),
+    max_sips = max(Cumulative_sips_overall_bee),
+    av_sipfreq = mean(sip_frequency, na.rm = TRUE),
+    number_feedingattempts = n(),
+    av_inter_sip_interval = mean(mean_inter_sip_interval, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+Fill in missing cumulative entries
+```{r}
+# 1. Create a reference grid of all combinations
+bee_time_solution_grid <- binned_data_duration %>%
+  distinct(bee_ID, Time_bin, Solution)
+
+# 2. Expand to all combinations of bee_ID x Time_bin x Solution
+full_data <- binned_data_duration %>%
+  distinct(bee_ID) %>%
+  crossing(
+    Time_bin = unique(binned_data_duration$Time_bin),
+    Solution = unique(binned_data_duration$Solution)
+  )
+
+# 3. Join original data into full grid
+filled_data <- full_data %>%
+  left_join(binned_data_duration, by = c("bee_ID", "Time_bin", "Solution")) %>%
+  # 4. Order for fill to work properly
+  dplyr::arrange(bee_ID, Solution, Time_bin) %>%
+  # 5. Fill missing cumulative durations forward within each bee + solution
+  dplyr::group_by(bee_ID, Solution) %>%
+  tidyr::fill(max_total_duration, .direction = "down") %>%
+  tidyr::fill(max_sips, .direction = "down") %>%
+  tidyr::fill(number_feedingattempts, .direction = "down") %>%
+  # 6. If it starts with missing (i.e., first bin), set to 0
+  dplyr::mutate(max_total_duration = replace_na(max_total_duration, 0),
+         max_sips = replace_na(max_sips, 0),
+         number_feedingattempts = replace_na(number_feedingattempts, 0)) %>%
+   # Step 1: lag previous total duration
+  dplyr::mutate(prev_duration = lag(max_total_duration, default = 0),
+                # Step 2: check if it increased
+                new_attempt = if_else(max_total_duration > prev_duration, 1, 0),
+                # Step 3: cumulative count only when duration increases
+                cumulative_feedingattempts = cumsum(if_else(new_attempt == 1, number_feedingattempts, 0))) %>%
+  dplyr::filter(!is.na(bee_ID) & bee_ID != "NA_NA") %>%
+  ungroup()
+```
+
+```{r}
+binned_data_summary <- filled_data %>%
+  dplyr::mutate(
+    Time_bin_str = as.character(Time_bin),
+    Time_bin_upper = as.numeric(sub(".*,(.*)\\)|.*,(.*)\\]", "\\1\\2", Time_bin_str))) 
+
+binned_data_summary <- binned_data_summary %>%
+  dplyr::arrange(Solution, Time_bin_upper) %>%
+  dplyr::group_by(Time_bin_upper, Solution) %>%
+  dplyr::summarise(av_cumulative_duration = mean(max_total_duration),
+                   av_cumulative_sips = mean(max_sips),
+                   av_sip_frequency = mean(av_sipfreq, na.rm = TRUE),
+                   av_cumulative_attempts = mean(cumulative_feedingattempts),
+                   av_ISI = mean(av_inter_sip_interval, na.rm = TRUE),
+                   .groups = "drop") #%>%
+  
+new_row <- data.frame(
+  Time_bin_upper = 0,
+  Solution = c("Q", "S"),  # Add both solutions for Time_bin = 0
+  av_cumulative_duration = 0,
+  av_cumulative_sips = 0,
+  av_cumulative_attempts = 0,
+  av_sip_frequency = 0,
+  av_ISI = 0)
+
+binned_data_summary <- bind_rows(binned_data_summary, new_row) %>%
+  dplyr::arrange(Solution, Time_bin_upper)
+
+binned_data_summary <- binned_data_summary %>%
+  dplyr::arrange(Solution, Time_bin_upper) %>%  # Ensure the data is ordered by Solution and Time_bin_upper
+  dplyr::group_by(Solution) %>%
+  dplyr::mutate(
+    av_duration_change = av_cumulative_duration - lag(av_cumulative_duration),
+    av_sips_change = av_cumulative_sips - lag(av_cumulative_sips),
+    av_attempts_change = av_cumulative_attempts - lag(av_cumulative_attempts)
+  ) %>%
+  dplyr::mutate(av_duration_change = replace_na(av_duration_change, 0),
+                av_sips_change = replace_na(av_sips_change, 0),
+                av_attempts_change = replace_na(av_attempts_change, 0)) %>%
+  ungroup()
+```
+
+```{r}
+# Create a function to perform bootstrapping on cumulative time series
+bootstrap_time_series <- function(data, num_samples) {
+  # Create a matrix to store the bootstrapped samples
+  boot_samples <- matrix(NA, nrow = num_samples, ncol = length(data))
+  # Loop over the number of bootstrap samples
+  for (i in 1:num_samples) {
+    # Sample with replacement from the cumulative data
+    boot_sample <- sample(data, size = length(data), replace = TRUE)
+    # Store the resampled cumulative data
+    boot_samples[i, ] <- cumsum(boot_sample)
+  }
+  # Return the matrix of bootstrapped cumulative time series
+  return(boot_samples)
+}
+```
+
+```{r}
+# Set seed for reproducibility
+set.seed(123)
+
+# Define cumulative time series data 
+time_series_S_duration <- binned_data_summary[which(binned_data_summary$Solution == "S"),]$av_duration_change
+# Number of bootstrap samples
+num_samples <- 1000
+
+# Run the bootstrap function
+boot_samples <- bootstrap_time_series(time_series_S_duration, num_samples)
+
+# Calculate the mean and 95% confidence intervals for each time point
+boot_means <- apply(boot_samples, 2, mean)
+boot_se <- apply(boot_samples, 2, sd)  # Standard deviation as SE
+boot_ci_lower <- apply(boot_samples, 2, function(x) quantile(x, 0.025))
+boot_ci_upper <- apply(boot_samples, 2, function(x) quantile(x, 0.975))
+
+# Annotate the original data with the error (lower and upper CI)
+annotated_data_duration <- data.frame(
+  Time = 1:length(time_series_S_duration),
+  Cumulative = time_series_S_duration,
+  Boot_Mean = boot_means,
+  SE = boot_se,
+  CI_Lower = boot_ci_lower,
+  CI_Upper = boot_ci_upper)
+
+annotated_data_duration$Actual_cumulative <- binned_data_summary[which(binned_data_summary$Solution == "S"),]$av_cumulative_duration
+annotated_data_duration$Solution <- "S"
+
+
+time_series_Q_duration <- binned_data_summary[which(binned_data_summary$Solution == "Q"),]$av_duration_change
+# Run the bootstrap function
+boot_samples <- bootstrap_time_series(time_series_Q_duration, num_samples)
+# Calculate the mean and 95% confidence intervals for each time point
+boot_means <- apply(boot_samples, 2, mean)
+boot_se <- apply(boot_samples, 2, sd)  # Standard deviation as SE
+boot_ci_lower <- apply(boot_samples, 2, function(x) quantile(x, 0.025))
+boot_ci_upper <- apply(boot_samples, 2, function(x) quantile(x, 0.975))
+# Annotate the original data with the error (lower and upper CI)
+annotated_data_duration2 <- data.frame(
+  Time = 1:length(time_series_Q_duration),
+  Cumulative = time_series_Q_duration,
+  Boot_Mean = boot_means,
+  SE = boot_se,
+  CI_Lower = boot_ci_lower,
+  CI_Upper = boot_ci_upper)
+annotated_data_duration2$Actual_cumulative <- binned_data_summary[which(binned_data_summary$Solution == "Q"),]$av_cumulative_duration
+annotated_data_duration2$Solution <- "Q"
+```
+
+```{r}
+# Add 0,0
+S_origin_row <- data.frame(
+  Time = 0,
+  Cumulative = 0,
+  Boot_Mean = NA,
+  SE = 0,
+  CI_Lower = NA,
+  CI_Upper = NA,
+  Actual_cumulative = 0,
+  Solution = "S",
+  Time_min = 0)
+Q_origin_row <- data.frame(
+  Time = 0,
+  Cumulative = 0,
+  Boot_Mean = NA,
+  SE = 0,
+  CI_Lower = NA,
+  CI_Upper = NA,
+  Actual_cumulative = 0,
+  Solution = "1",
+  Time_min = 0)
+```
+
+```{r}
+Cumulative_data_error_duration <- rbind(annotated_data_duration, annotated_data_duration2)
+Cumulative_data_error_duration$Time_min <- (Cumulative_data_error_duration$Time * 60)-60
+
+# Add the new row to the dataframe
+Cumulative_data_error_duration <- rbind(Cumulative_data_error_duration, S_origin_row, Q_origin_row)
+Cumulative_data_error_duration$Time_hrs <- Cumulative_data_error_duration$Time_min/60
+
+cumulative_indiv_duration_plot <- ggplot(Cumulative_data_error_duration[which(Cumulative_data_error_duration$Time_min<=360),], aes(x = Time_hrs, y = Actual_cumulative, color = Solution, group = Solution)) +
+  geom_line(size = 1.5) + theme_bw() +
+  theme(axis.title.x = element_text(size = 10),  
+    axis.title.y = element_text(size = 10), 
+    axis.text.x = element_text(size = 10),
+    axis.text.y = element_text(size = 10),
+    axis.ticks.x = element_blank(),
+    panel.background = element_rect(fill = NA, color = NA),  
+    plot.background = element_rect(fill = NA, color = NA),   
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold",)) + 
+  geom_ribbon(aes(ymin = Actual_cumulative-SE, ymax = Actual_cumulative+SE, fill = Solution), alpha = 0.4, color = NA) + labs(y = "Mean cumulative time feeding per bee (s)", x = "Time in experiment (hours)") +
+  scale_color_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  scale_fill_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +  
+  scale_x_continuous(breaks = seq(0, 6, by = 1))
+
+cumulative_indiv_duration_plot
+```
+
+## Same for sips
+```{r}
+# Define cumulative time series data
+time_series_S_sips <- binned_data_summary[which(binned_data_summary$Solution == "S"),]$av_sips_change
+# Number of bootstrap samples
+num_samples <- 1000
+
+# Run the bootstrap function
+boot_samples <- bootstrap_time_series(time_series_S_sips, num_samples)
+
+# Calculate the mean and 95% confidence intervals for each time point
+boot_means <- apply(boot_samples, 2, mean)
+boot_se <- apply(boot_samples, 2, sd)  # Standard deviation as SE
+boot_ci_lower <- apply(boot_samples, 2, function(x) quantile(x, 0.025))
+boot_ci_upper <- apply(boot_samples, 2, function(x) quantile(x, 0.975))
+
+# Annotate the original data with the error (lower and upper CI)
+annotated_data_sips <- data.frame(
+  Time = 1:length(time_series_S_sips),
+  Cumulative = time_series_S_sips,
+  Boot_Mean = boot_means,
+  SE = boot_se,
+  CI_Lower = boot_ci_lower,
+  CI_Upper = boot_ci_upper)
+
+annotated_data_sips$Actual_cumulative <- binned_data_summary[which(binned_data_summary$Solution == "S"),]$av_cumulative_sips
+annotated_data_sips$Solution <- "S"
+
+
+time_series_Q_sips <- binned_data_summary[which(binned_data_summary$Solution == "Q"),]$av_sips_change
+# Run the bootstrap function
+boot_samples <- bootstrap_time_series(time_series_Q_sips, num_samples)
+# Calculate the mean and 95% confidence intervals for each time point
+boot_means <- apply(boot_samples, 2, mean)
+boot_se <- apply(boot_samples, 2, sd)  # Standard deviation as SE
+boot_ci_lower <- apply(boot_samples, 2, function(x) quantile(x, 0.025))
+boot_ci_upper <- apply(boot_samples, 2, function(x) quantile(x, 0.975))
+# Annotate the original data with the error (lower and upper CI)
+annotated_data_sips2 <- data.frame(
+  Time = 1:length(time_series_Q_sips),
+  Cumulative = time_series_Q_sips,
+  Boot_Mean = boot_means,
+  SE = boot_se,
+  CI_Lower = boot_ci_lower,
+  CI_Upper = boot_ci_upper)
+annotated_data_sips2$Actual_cumulative <- binned_data_summary[which(binned_data_summary$Solution == "Q"),]$av_cumulative_sips
+annotated_data_sips2$Solution <- "Q"
+```
+
+```{r}
+Cumulative_data_error_sips <- rbind(annotated_data_sips, annotated_data_sips2)
+Cumulative_data_error_sips$Time_min <- (Cumulative_data_error_sips$Time * 60)-60
+
+# Add the new row to the dataframe
+Cumulative_data_error_sips <- rbind(Cumulative_data_error_sips, S_origin_row, Q_origin_row)
+Cumulative_data_error_sips$Time_hrs <- Cumulative_data_error_sips$Time_min/60
+
+cumulative_indiv_sips_plot <- ggplot(Cumulative_data_error_sips[which(Cumulative_data_error_sips$Time_min<=360),], aes(x = Time_hrs, y = Actual_cumulative, color = Solution, group = Solution)) +
+  geom_line(size = 1.5) + theme_bw() +
+  theme(axis.title.x = element_text(size = 10),  # x axis label size
+    axis.title.y = element_text(size = 10),  # y axis label size
+    axis.text.x = element_text(size = 10),
+    axis.text.y = element_text(size = 10),
+    axis.ticks.x = element_blank(),
+    panel.background = element_rect(fill = NA, color = NA),  # Transparent panel background
+    plot.background = element_rect(fill = NA, color = NA),    # Transparent plot background
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold",),
+    legend.position = "right") + 
+  geom_ribbon(aes(ymin = Actual_cumulative-SE, ymax = Actual_cumulative+SE, fill = Solution), alpha = 0.4, color = NA) +
+  #theme_bw() +
+  labs(y = "Mean cumulative sips per bee", x = "Time in experiment (hours)") +
+  scale_color_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  scale_fill_manual(values = c("S" = "#5dade2", "Q" = "#820427")) #+  scale_x_continuous(
+    #breaks = seq(0, 6, by = 1)) #+ ylim(c(0,400)) #+ theme(aspect.ratio = 1)
+cumulative_indiv_sips_plot
+```
+
+
+## Feeding attempts over time (cumulative bouts)
+```{r}
+time_series_S_attempts <- binned_data_summary[which(binned_data_summary$Solution == "S"),]$av_attempts_change
+boot_samples <- bootstrap_time_series(time_series_S_attempts, num_samples)
+
+# Calculate the mean and 95% confidence intervals for each time point
+boot_means <- apply(boot_samples, 2, mean)
+boot_se <- apply(boot_samples, 2, sd)  # Standard deviation as SE
+boot_ci_lower <- apply(boot_samples, 2, function(x) quantile(x, 0.025))
+boot_ci_upper <- apply(boot_samples, 2, function(x) quantile(x, 0.975))
+
+# Annotate the original data with the error (lower and upper CI)
+annotated_data_attempts <- data.frame(
+  Time = 1:length(time_series_S_attempts),
+  Cumulative = time_series_S_attempts,
+  Boot_Mean = boot_means,
+  SE = boot_se,
+  CI_Lower = boot_ci_lower,
+  CI_Upper = boot_ci_upper)
+
+annotated_data_attempts$Actual_cumulative <- binned_data_summary[which(binned_data_summary$Solution == "S"),]$av_cumulative_attempts
+annotated_data_attempts$Solution <- "S"
+
+
+time_series_Q_attempts <- binned_data_summary[which(binned_data_summary$Solution == "Q"),]$av_attempts_change
+boot_samples <- bootstrap_time_series(time_series_Q_attempts, num_samples)
+# Calculate the mean and 95% confidence intervals for each time point
+boot_means <- apply(boot_samples, 2, mean)
+boot_se <- apply(boot_samples, 2, sd)  # Standard deviation as SE
+boot_ci_lower <- apply(boot_samples, 2, function(x) quantile(x, 0.025))
+boot_ci_upper <- apply(boot_samples, 2, function(x) quantile(x, 0.975))
+# Annotate the original data with the error (lower and upper CI)
+annotated_data_attempts2 <- data.frame(
+  Time = 1:length(time_series_Q_attempts),
+  Cumulative = time_series_Q_attempts,
+  Boot_Mean = boot_means,
+  SE = boot_se,
+  CI_Lower = boot_ci_lower,
+  CI_Upper = boot_ci_upper)
+annotated_data_attempts2$Actual_cumulative <- binned_data_summary[which(binned_data_summary$Solution == "Q"),]$av_cumulative_attempts
+annotated_data_attempts2$Solution <- "Q"
+```
+
+```{r}
+Cumulative_data_error_attempts <- rbind(annotated_data_attempts, annotated_data_attempts2)
+Cumulative_data_error_attempts$Time_min <- (Cumulative_data_error_attempts$Time * 60)-60
+Cumulative_data_error_attempts$Time_hrs <- Cumulative_data_error_attempts$Time_min/60
+
+cumulative_indiv_attempts_plot <- ggplot(Cumulative_data_error_attempts[which(Cumulative_data_error_attempts$Time_min<=360),], aes(x = Time_hrs, y = Actual_cumulative, color = Solution, group = Solution)) +
+  geom_line(size = 1.5) + theme_bw() +
+  theme(axis.title.x = element_text(size = 10), 
+    axis.title.y = element_text(size = 10),
+    axis.text.x = element_text(size = 10),
+    axis.text.y = element_text(size = 10),
+    axis.ticks.x = element_blank(),
+    panel.background = element_rect(fill = NA, color = NA), 
+    plot.background = element_rect(fill = NA, color = NA), 
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold",),
+    legend.position = "right"
+  ) + 
+  geom_ribbon(aes(ymin = Actual_cumulative-SE, ymax = Actual_cumulative+SE, fill = Solution), alpha = 0.4, color = NA) +
+  labs(y = "Mean cumulative feeds per bee (s)", x = "Time in experiment (hours)") +
+  scale_color_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  scale_fill_manual(values = c("S" = "#5dade2", "Q" = "#820427"))
+cumulative_indiv_attempts_plot
+```
+
+# 8. Final cumulative behavioural totals by solution 
+
+```{r}
+all_drinking_data_cumulative_0 <- all_drinking_data_cumulative_0 %>%
+  dplyr::arrange(bee_ID, Time_hrs) %>%
+  dplyr::group_by(bee_ID, Solution) %>%
+  dplyr::mutate(Cumulative_Duration_overall_bee = cumsum(duration),
+                Cumulative_indiv_duration_sec = cumsum(duration*60),
+                Cumulative_sips_overall_bee = cumsum(total_sips),
+                Cumulative_attempts_bee = row_number()) %>%
+  ungroup()
+
+cumulative_analysis_data_S <- all_drinking_data_cumulative_0[which(all_drinking_data_cumulative_0$Solution == "S"),] 
+cumulative_analysis_data_Q <- all_drinking_data_cumulative_0[which(all_drinking_data_cumulative_0$Solution == "Q"),]
+```
+
+Final individual durations on either solution boxplot
+```{r}
+final_duration_S <- cumulative_analysis_data_S %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::summarise(final_duration = max(Cumulative_Duration_overall_bee),
+                   Solution = "S",
+                   .groups = "drop")
+final_duration_Q <- cumulative_analysis_data_Q %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::summarise(final_duration = max(Cumulative_Duration_overall_bee),
+                   Solution = "Q",
+                   .groups = "drop")
+final_duration_S <- final_duration_S %>% 
+  dplyr::filter(bee_ID != "NA_NA")
+final_duration_Q <- final_duration_Q %>% 
+  dplyr::filter(bee_ID != "NA_NA")
+
+final_duration <- rbind(final_duration_S, final_duration_Q)
+
+final_duration$Behaviour <- "Duration"
+
+final_duration$Solution <- factor(final_duration$Solution, levels = c("S", "Q"))
+
+final_duration <- final_duration %>%
+  dplyr::group_by(Solution) %>%
+  dplyr::mutate(
+    Q1_duration = quantile(final_duration, 0.25, na.rm = TRUE),
+    Q3_duration = quantile(final_duration, 0.75, na.rm = TRUE),
+    IQR_duration = Q3_duration - Q1_duration,
+    is_outlier_duration = final_duration < (Q1_duration - 1.5 * IQR_duration) |
+                          final_duration > (Q3_duration + 1.5 * IQR_duration)) %>% ungroup()
+
+final_duration$total_sec <- final_duration$final_duration*60
+```
+
+```{r}
+duration_solution_bp <- ggplot(final_duration, aes(x = Solution, y = final_duration*60, fill = Solution)) +
+  geom_boxplot(alpha = 0.2, width = 0.5) + #color = "#820427") +  # Make boxplots transparent
+  geom_jitter(data = filter(final_duration, !is_outlier_duration),
+            width = 0.05, size = 1, alpha = 0.6) +
+  theme_minimal() + stat_summary(fun = mean, geom = "point", size = 3, aes(color = Solution)) +  # Mean as dot
+  labs(title = "", x = "", y = "Final duration") +
+  scale_fill_manual(values = c("S" = "#5dade2", "Q" = "#800020")) +
+  scale_color_manual(values = c("S" = "#5dade2", "Q" = "#800020")) +  
+  theme(
+    axis.title = element_text(size = 0),
+    axis.title.x = element_text(size = 0),  # Align y-axis titles by removing x-axis title
+    axis.title.y = element_text(size = 10),  # y axis label size
+    axis.text.y = element_text(size = 10),
+    legend.position = "none",
+    panel.background = element_rect(fill = NA, color = NA),
+    plot.background = element_rect(fill = NA, color = NA),  
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold")
+  ) + scale_x_discrete(labels = c("S" = "Sucrose", "Q" = "Quinine")) 
+
+duration_solution_bp
+```
+
+```{r}
+end_cumulative_data <- filled_data[which(filled_data$Time_bin == "(5,6]"),]
+end_cumulative_data$Solution <- as.factor(end_cumulative_data$Solution)
+
+end_pref_df_duration <- end_cumulative_data %>%
+  dplyr::filter(Time_bin == "(5,6]") %>%
+  dplyr::select(bee_ID, Solution, max_total_duration) %>%
+  pivot_wider(
+    names_from = Solution,
+    values_from = max_total_duration,
+    names_prefix = "duration_"
+  ) %>%
+  dplyr::mutate(
+    quinine_PI_duration = (duration_Q - duration_S) / (duration_Q + duration_S)
+  ) %>%
+  dplyr::select(bee_ID, quinine_PI_duration)
+
+end_pref_sips <- end_cumulative_data %>%
+  dplyr::filter(Time_bin == "(5,6]") %>%
+  dplyr::select(bee_ID, Solution, max_sips) %>%
+  pivot_wider(
+    names_from = Solution,
+    values_from = max_sips,
+    names_prefix = "sips_"
+  ) %>%
+  dplyr::mutate(
+    quinine_PI_sips = (sips_Q - sips_S) / (sips_Q + sips_S)
+  ) %>%
+  dplyr::select(bee_ID, quinine_PI_sips)
+
+#Merge by bee_ID
+all_end_pref <- left_join(end_pref_df_duration, end_pref_sips, by = "bee_ID")
+
+all_end_pref <- all_end_pref %>%
+  dplyr::mutate(
+    Q1_duration = quantile(quinine_PI_duration, 0.25, na.rm = TRUE),
+    Q1_sips = quantile(quinine_PI_sips, 0.25, na.rm = TRUE),
+    Q3_duration = quantile(quinine_PI_duration, 0.75, na.rm = TRUE),
+    Q3_sips = quantile(quinine_PI_sips, 0.75, na.rm = TRUE),
+    IQR_duration = Q3_duration - Q1_duration,
+    IQR_sips = Q3_sips - Q1_sips,
+    is_outlier_duration = quinine_PI_duration < (Q1_duration - 1.5 * IQR_duration) | quinine_PI_duration > (Q3_duration + 1.5 * IQR_duration), 
+    is_outlier_sips = quinine_PI_sips < (Q1_sips - 1.5 * IQR_sips) | quinine_PI_sips > (Q3_sips + 1.5 * IQR_sips))
+```
+
+
+First reformat data
+```{r}
+# Pivot the two measures separately, then join them
+durations <- end_cumulative_data %>%
+  dplyr::select(bee_ID, Time_bin, Solution, max_total_duration) %>%
+  pivot_wider(names_from = Solution, values_from = max_total_duration, names_prefix = "dur_")
+
+sips <- end_cumulative_data %>%
+  dplyr::select(bee_ID, Time_bin, Solution, max_sips) %>%
+  pivot_wider(names_from = Solution, values_from = max_sips, names_prefix = "sips_")
+
+# Join both together
+wide_data <- left_join(durations, sips, by = c("bee_ID", "Time_bin")) %>%
+  dplyr::mutate(diff_duration = dur_Q - dur_S)
+```
+
+Then check assumptions
+```{r}
+#Comparing difference against 0
+hist(wide_data$diff_duration)
+shapiro.test(wide_data$diff_duration) #Normally distributed
+t.test(wide_data$diff_duration) #They are different
+
+#Direct paired comparison
+duration_ttest_results <- t.test(wide_data$dur_Q, wide_data$dur_S, paired = TRUE)
+duration_ttest_results
+```
+
+Final sips per individual by solution
+```{r}
+final_sips_S <- cumulative_analysis_data_S %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::summarise(final_sips = max(Cumulative_sips_overall_bee),
+                   Solution = "S",
+                   .groups = "drop")
+final_sips_Q <- cumulative_analysis_data_Q %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::summarise(final_sips = max(Cumulative_sips_overall_bee),
+                   Solution = "Q",
+                   .groups = "drop")
+final_sips_S <- final_sips_S %>% 
+  filter(bee_ID != "NA_NA")
+final_sips_Q <- final_sips_Q %>% 
+  filter(bee_ID != "NA_NA")
+
+final_sips <- rbind(final_sips_S, final_sips_Q)
+
+final_sips <- final_sips %>%
+  dplyr::group_by(Solution) %>%
+  dplyr::mutate(
+    Q1_sips = quantile(final_sips, 0.25, na.rm = TRUE),
+    Q3_sips = quantile(final_sips, 0.75, na.rm = TRUE),
+    IQR_sips = Q3_sips - Q1_sips,
+    is_outlier_duration = final_sips < (Q1_sips - 1.5 * IQR_sips) |
+                          final_sips > (Q3_sips + 1.5 * IQR_sips)) %>% ungroup()
+
+final_sips$Solution <- factor(final_sips$Solution, levels = c("S", "Q"))
+final_sips$Behaviour <- "Sips"
+```
+
+```{r}
+sips_solution_bp <- ggplot(final_sips, aes(x = Solution, y = final_sips, fill = Solution)) +
+  geom_boxplot(alpha = 0.2, width = 0.5) + 
+  geom_jitter(data = filter(final_sips, !is_outlier_duration),
+            width = 0.05, size = 1, alpha = 0.6) +
+  theme_minimal() + stat_summary(fun = mean, geom = "point", size = 3, aes(color = Solution)) + 
+  labs(title = "", x = "", y = "Total sips") +
+  scale_fill_manual(values = c("S" = "#5dade2", "Q" = "#800020")) +
+  scale_color_manual(values = c("S" = "#5dade2", "Q" = "#800020")) +  
+  theme(
+    axis.title = element_text(size = 0),
+    axis.title.x = element_text(size = 0),
+    axis.title.y = element_text(size = 10),  
+    axis.text.y = element_text(size = 10),
+    legend.position = "none",
+    panel.background = element_rect(fill = NA, color = NA), 
+    plot.background = element_rect(fill = NA, color = NA),  
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold")
+  ) + scale_x_discrete(labels = c("S" = "Sucrose", "Q" = "Quinine")) 
+
+sips_solution_bp
+```
+
+```{r}
+wide_data <- wide_data %>%
+  dplyr::mutate(diff_sips = sips_Q - sips_S)
+```
+
+Then check assumptions
+```{r}
+hist(wide_data$diff_sips)
+shapiro.test(wide_data$diff_sips)
+t.test(wide_data$diff_sips) 
+
+sip_ttest_results <- t.test(wide_data$sips_Q, wide_data$sips_S, paired = TRUE)
+sip_ttest_results
+```
+
+
+Final individual attempts on either solution boxplot
+```{r}
+final_attempts_S <- cumulative_analysis_data_S %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::summarise(final_attempts = max(Cumulative_attempts_bee),
+                   Solution = "S",
+                   .groups = "drop")
+final_attempts_Q <- cumulative_analysis_data_Q %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::summarise(final_attempts = max(Cumulative_attempts_bee),
+                   Solution = "Q",
+                   .groups = "drop")
+final_attempts_S <- final_attempts_S %>% 
+  dplyr::filter(bee_ID != "NA_NA")
+final_attempts_Q <- final_attempts_Q %>% 
+  dplyr::filter(bee_ID != "NA_NA")
+
+
+final_attempts <- rbind(final_attempts_S, final_attempts_Q)
+
+final_attempts_complete <- final_attempts %>%
+  complete(
+    bee_ID,
+    Solution = c("S", "Q"),
+    fill = list(
+      final_attempts = 0,
+      Behaviour = "Attempts"
+    )
+  ) %>%
+  dplyr::filter(bee_ID != "NA_NA")
+
+final_attempts_complete$Behaviour <- "Attempts"
+
+final_attempts_complete$Solution <- factor(final_attempts_complete$Solution, levels = c("S", "Q"))
+
+final_attempts_complete <- final_attempts_complete %>%
+  dplyr::group_by(Solution) %>%
+  dplyr::mutate(
+    Q1_attempts = quantile(final_attempts, 0.25, na.rm = TRUE),
+    Q3_attempts = quantile(final_attempts, 0.75, na.rm = TRUE),
+    IQR_attempts = Q3_attempts - Q1_attempts,
+    is_outlier_attempts = final_attempts < (Q1_attempts - 1.5 * IQR_attempts) |
+                          final_attempts > (Q3_attempts + 1.5 * IQR_attempts)) %>% ungroup()
+```
+
+```{r}
+attempts_solution_bp <- ggplot(final_attempts_complete, aes(x = Solution, y = final_attempts, fill = Solution)) +
+  geom_boxplot(alpha = 0.2, width = 0.5) + #color = "#820427") +  # Make boxplots transparent
+  geom_jitter(data = filter(final_attempts_complete, !is_outlier_attempts),
+            width = 0.05, size = 1, alpha = 0.6) +
+  theme_minimal() + stat_summary(fun = mean, geom = "point", size = 3, aes(color = Solution)) +  # Mean as dot
+  labs(title = "", x = "", y = "Mean cumulative feeds per bee") +
+  scale_fill_manual(values = c("S" = "#5dade2", "Q" = "#800020")) +
+  scale_color_manual(values = c("S" = "#5dade2", "Q" = "#800020")) +  
+  theme(
+    axis.title = element_text(size = 0),
+    axis.title.x = element_text(size = 0),  # Align y-axis titles by removing x-axis title
+    axis.title.y = element_text(size = 10),  # y axis label size
+    #axis.text.x = element_blank(),
+    axis.text.y = element_text(size = 10),
+    legend.position = "none",
+    panel.background = element_rect(fill = NA, color = NA),  # Transparent panel background
+    plot.background = element_rect(fill = NA, color = NA),    # Transparent plot background
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold")
+  ) + #ylim(c(-1,1)) + 
+ # geom_hline(yintercept = 0, color = "grey", size = 0.8) +
+  scale_x_discrete(labels = c("S" = "Sucrose", "Q" = "Quinine")) #+# Baseline at y=0
+  #scale_y_continuous(limits = c(0, 60), breaks = seq(0, 60, by = 20))
+
+attempts_solution_bp
+```
+
+```{r}
+attempt_diff <- final_attempts_complete %>%
+  dplyr::select(bee_ID, Solution, final_attempts) %>%
+  pivot_wider(
+    names_from = Solution,
+    values_from = final_attempts
+  ) %>%
+  dplyr::mutate(
+    diff_Q_minus_S = Q - S
+  )
+
+attempt_diff
+
+hist(attempt_diff$diff_Q_minus_S)
+shapiro.test(attempt_diff$diff_Q_minus_S) 
+
+t.test(attempt_diff$diff_Q_minus_S) 
+attempts_ttest_results <- t.test(attempt_diff$Q, attempt_diff$S, paired = TRUE)
+attempts_ttest_results
+```
+
+Adjusted p vals
+```{r}
+# Collect p-values
+raw_p <- c(duration_ttest_results$p.value,
+           sip_ttest_results$p.value,
+           attempts_ttest_results$p.value)
+
+# Adjust p-values
+p.adjust(raw_p, method = "bonferroni")
+```
+
+# 9. Preference indices 
+
+*Mass-based PI*
+
+```{r}
+blinds_ID <- blinds %>%
+  dplyr::mutate(bee_ID_numeric = paste(Round, RPi, sep = "_"))
+
+blinds_ID$Change <- as.numeric(blinds_ID$Change)
+
+blinds_ID$Change_net <- blinds_ID$Change - mean(blinds_ID[which(blinds_ID$RPi == "Evap"),]$Change)
+blinds_ID$Change_net <- ifelse(blinds_ID$Change_net < 0, 0, blinds_ID$Change_net)
+
+# Create a new dataframe with one row per bee and compute the preference index
+bee_preference_data <- blinds_ID[which(blinds_ID$Notes == ""),] %>%
+  dplyr::group_by(bee_ID_numeric) %>%  # Group by bee ID and Treatment
+  dplyr::summarize(
+    total_Q = sum(Change_net[Solution == "Q"], na.rm = TRUE),
+    total_S = sum(Change_net[Solution == "S"], na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    # Calculate preference index based on the treatment
+    preference_index = (total_Q - total_S) / (total_Q + total_S))
+
+# Check the resulting dataframe
+head(bee_preference_data)
+
+bee_preference_data <- bee_preference_data %>%
+  dplyr::mutate(
+    Q1 = quantile(preference_index, 0.25, na.rm = TRUE),
+    Q3 = quantile(preference_index, 0.75, na.rm = TRUE),
+    IQR = Q3 - Q1,
+    is_outlier = preference_index < (Q1 - 1.5 * IQR) | preference_index > (Q3 + 1.5 * IQR))
+
+bee_preference_data <- bee_preference_data[which(bee_preference_data$bee_ID_numeric != "4_Evap"),]
+bee_preference_data <- bee_preference_data[which(bee_preference_data$bee_ID_numeric != "5_Evap"),]
+```
+Plot mass-based PI
+```{r}
+bee_preference_data2 <- bee_preference_data %>%
+  dplyr::mutate(
+    Q1 = quantile(preference_index, 0.25, na.rm = TRUE),
+    Q3 = quantile(preference_index, 0.75, na.rm = TRUE),
+    IQR = Q3 - Q1,
+    is_outlier = preference_index < (Q1 - 1.5 * IQR) | preference_index > (Q3 + 1.5 * IQR)
+  )
+
+quinine_PI_bp_outliers <- ggplot(bee_preference_data2, aes(x = "", y = preference_index, fill = "")) +
+  geom_boxplot(alpha = 0, width = 0.1) +
+  geom_jitter(data = bee_preference_data2, aes(color = preference_index), width = 0.05, size = 1, alpha = 1) +
+  theme_minimal() + stat_summary(fun = mean, geom = "point", shape = 21, size = 3, color = "#820427") +  
+  labs(title = "Conventional 24h volume-based PI", x = "", y = "Preference index") +
+  scale_color_gradient2(
+    low = "#5dade2", 
+    mid = "snow3",     
+    high = "#820427",
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "PI") +
+  scale_fill_manual(values = "black") +
+  theme(
+    axis.title = element_text(size = 0),
+    axis.title.x = element_text(size = 0),  
+    axis.title.y = element_text(size = 10),  
+    axis.text.x = element_blank(),
+    axis.text.y = element_text(size = 10),
+    legend.position = "none",
+    panel.background = element_rect(fill = NA, color = NA), 
+    plot.background = element_rect(fill = NA, color = NA),  
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold")
+  ) + ylim(c(-1,1)) + 
+  geom_hline(yintercept = 0, color = "grey", size = 0.8) 
+
+quinine_PI_bp_outliers
+```
+
+
+Mass consumed of each solution
+```{r}
+long_bee_preference_data2 <- bee_preference_data2 %>%
+  pivot_longer(
+    cols = c(total_Q, total_S),
+    names_to = "Solution",
+    names_prefix = "total_",
+    values_to = "total"
+  )
+long_bee_preference_data2$Solution <- as.factor(long_bee_preference_data2$Solution)
+
+long_bee_preference_data2 <- long_bee_preference_data2 %>%
+  group_by(Solution) %>%
+  dplyr::mutate(
+    Q1 = quantile(total, 0.25, na.rm = TRUE),
+    Q3 = quantile(total, 0.75, na.rm = TRUE),
+    IQR = Q3 - Q1,
+    is_outlier = total < (Q1 - 1.5 * IQR) | total > (Q3 + 1.5 * IQR)
+  )
+
+long_bee_preference_data2$ul <- (long_bee_preference_data2$total/1.127)*1000
+```
+
+```{r}
+long_bee_preference_data2$Solution <- factor(long_bee_preference_data2$Solution, levels = c("S", "Q"))
+
+vol_solution_boxplots <- ggplot(long_bee_preference_data2, aes(x = Solution, y = ul, fill = Solution)) +
+  geom_boxplot(alpha = 0.2, width = 0.1) + 
+  geom_jitter(data = filter(long_bee_preference_data2, !is_outlier),
+            width = 0.05, size = 1, alpha = 0.6) +
+  theme_minimal() + stat_summary(fun = mean, geom = "point", size = 3, aes(color = Solution)) +  
+  labs(title = "", x = "", y = "Total consumed (μl)") +
+  scale_fill_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  scale_color_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +  
+  theme(
+    axis.title = element_text(size = 0),
+    axis.title.x = element_text(size = 0), 
+    axis.title.y = element_text(size = 10), 
+    axis.text.y = element_text(size = 10),
+    legend.position = "none",
+    panel.background = element_rect(fill = NA, color = NA), 
+    plot.background = element_rect(fill = NA, color = NA),   
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold")) +
+  geom_hline(yintercept = 0, color = "grey", size = 0.8) +
+  scale_x_discrete(labels = c("S" = "Sucrose", "Q" = "Sucrose + 10μM quinine"))
+
+vol_solution_boxplots
+```
+
+
+
+*Duration-based PI*
+
+Plot
+```{r}
+quinine_PI_duration_bp <- ggplot(all_end_pref, aes(x = "", y = quinine_PI_duration, fill = "")) +
+  geom_boxplot(alpha = 0, width = 0.1) + 
+  geom_jitter(data = all_end_pref, aes(color = quinine_PI_duration), width = 0.05, size = 1, alpha = 1) + 
+  theme_minimal() +
+  stat_summary(fun = mean, geom = "point", shape = 21, size = 3) +
+  labs(
+    title = "Conventional 24h volume-based PI",
+    x = "",
+    y = "Preference index"
+  ) +   scale_color_gradient2(
+    low = "#5dade2",   
+    mid = "snow3",     
+    high = "#820427", 
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "PI") +
+  scale_fill_manual(values = "black") +
+  theme(
+    axis.title = element_text(size = 0),
+    axis.title.x = element_text(size = 0), 
+    axis.title.y = element_text(size = 10), 
+    axis.text.x = element_blank(),
+    axis.text.y = element_text(size = 10),
+    legend.position = "none",
+    panel.background = element_rect(fill = NA, color = NA), 
+    plot.background = element_rect(fill = NA, color = NA), 
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold")
+  ) + ylim(c(-1,1)) + 
+  geom_hline(yintercept = 0, color = "grey", size = 0.8)
+
+quinine_PI_duration_bp
+```
+
+
+```{r}
+quinine_PI_sips <- ggplot(all_end_pref, aes(x = "", y = quinine_PI_sips, fill = "")) +
+  geom_boxplot(alpha = 0, width = 0.1) + 
+  geom_jitter(data = all_end_pref, aes(color = quinine_PI_duration), width = 0.05, size = 1, alpha = 1) + 
+  theme_minimal() +
+  stat_summary(fun = mean, geom = "point", shape = 21, size = 3) + 
+  labs(
+    title = "Sip-based PI",
+    x = "",
+    y = "Preference index"
+  ) + scale_color_gradient2(
+    low = "#5dade2",   
+    mid = "snow3",     
+    high = "#820427", 
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "PI") +
+  scale_fill_manual(values = "black") +
+  theme(
+    axis.title = element_text(size = 0),
+    axis.title.x = element_text(size = 0),  
+    axis.title.y = element_text(size = 10), 
+    axis.text.x = element_blank(),
+    axis.text.y = element_text(size = 10),
+    legend.position = "none",
+    panel.background = element_rect(fill = NA, color = NA), 
+    plot.background = element_rect(fill = NA, color = NA),   
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold")
+  ) + ylim(c(-1,1)) + 
+  geom_hline(yintercept = 0, color = "grey", size = 0.8)
+
+quinine_PI_sips
+```
+
+
+## PI Stats 
+
+Duration-based PI
+
+```{r}
+hist(log(end_pref_df_duration$quinine_PI_duration+1))
+shapiro.test(log(end_pref_df_duration$quinine_PI_duration+1))
+#Weird distribution that can't rescue with log or sqrt
+
+median(end_pref_df_duration$quinine_PI_duration)
+duration_PI_test <- wilcox.test(end_pref_df_duration$quinine_PI_duration, mu = 0)
+duration_PI_test
+```
+Sip-based PI
+```{r}
+hist(log(all_end_pref$quinine_PI_sips+1))
+hist(log(-all_end_pref$quinine_PI_sips))
+
+sip_PI_test <- wilcox.test(all_end_pref$quinine_PI_sips, mu = 0)
+median(all_end_pref$quinine_PI_sips)
+sip_PI_test
+```
+Volume-based PI
+```{r}
+hist(log(bee_preference_data$preference_index+1))
+
+mass_PI_test <- wilcox.test(bee_preference_data$preference_index, mu = 0)
+median(bee_preference_data$preference_index, na.rm = TRUE)
+mass_PI_test
+```
+
+Adjusted pvals
+```{r}
+mass_PI_test$p.value
+
+# Collect p-values
+raw_p_PI <- c(mass_PI_test$p.value,
+           duration_PI_test$p.value,
+           sip_PI_test$p.value)
+
+# Adjust p-values
+p.adjust(raw_p_PI, method = "bonferroni")
+```
+
+PIs vs PIs
+
+```{r}
+# Rename columns in bee_preference_data
+volume_pref <- bee_preference_data %>%
+  dplyr::rename(
+    bee_ID = bee_ID_numeric,
+    quinine_PI_volume = preference_index
+  ) %>%
+  dplyr::select(bee_ID, quinine_PI_volume)
+
+# Merge with all_end_pref
+merged_PI <- all_end_pref %>%
+  left_join(volume_pref, by = "bee_ID")
+
+# Convert to long format
+PI_long <- merged_PI %>%
+  dplyr::select(
+    bee_ID,
+    quinine_PI_duration,
+    quinine_PI_sips,
+    quinine_PI_volume) %>%
+  pivot_longer(
+    cols = starts_with("quinine_PI"),
+    names_to = "PI_type",
+    values_to = "PI") %>%
+  dplyr::mutate(
+    PI_type = recode(
+      PI_type,
+      quinine_PI_duration = "duration",
+      quinine_PI_sips = "sips",
+      quinine_PI_volume = "volume"))
+
+head(PI_long)
+```
+
+Duration vs volume
+```{r}
+cor.test(
+  merged_PI$quinine_PI_duration,
+  merged_PI$quinine_PI_volume,
+  method = "spearman",
+  use = "complete.obs")
+```
+
+Sips vs volume
+```{r}
+cor.test(
+  merged_PI$quinine_PI_sips,
+  merged_PI$quinine_PI_volume,
+  method = "spearman",
+  use = "complete.obs")
+```
+
+# 10. Identify when each bee initiated feeding one one/both tubes
+
+```{r}
+# Create bout_no_perbee variable that increments for each row within each unique Round/RPi combination
+filtered_drinking_data <- filtered_drinking_data %>%
+    dplyr::group_by(Round, RPi) %>% # Group by Round and RPi
+    dplyr::arrange(Time_min) %>% #Order by time
+    dplyr::mutate(bout_no_perbee = row_number()) %>% # Create an incremental bout number per bee
+    ungroup()
+```
+
+```{r}
+first_bouts <- filtered_drinking_data %>%
+    dplyr::filter(bout_no_perbee == 1)
+first_feeding_timestamps <- first_bouts$Time_min
+```
+
+```{r}
+# Create a time variable (e.g., experiment time from 0 to max feeding time)
+experiment_time <- seq(0, max(first_feeding_timestamps), length.out = 100)
+
+# Create binary response for each bee at each time point
+feeding_data_long <- expand.grid(experiment_time = experiment_time, bee_id = 1:length(first_feeding_timestamps))
+feeding_data_long$feeding_initiated <- ifelse(feeding_data_long$experiment_time >=
+                                              sapply(feeding_data_long$bee_id, function(x) first_feeding_timestamps[x]), 1, 0)
+# Group by experiment_time and calculate the average for each time point
+avg_feeding_data <- feeding_data_long %>%
+  dplyr::group_by(experiment_time) %>%
+  dplyr::summarise(avg_feeding_status = mean(feeding_initiated, na.rm = TRUE)) %>%
+  ungroup()
+```
+
+```{r}
+initiation_plot <- ggplot(feeding_data_long, aes(x = experiment_time, y = feeding_initiated)) +
+  geom_jitter(width = 0.5, height = 0.05, alpha = 0.4, color = "gray") +
+  # Plot the average response
+  geom_line(data = avg_feeding_data, aes(x = experiment_time, y = avg_feeding_status),
+            size = 1) +
+  geom_point(data = avg_feeding_data, aes(x = experiment_time, y = avg_feeding_status),
+             size = 3) +
+  labs(x = "Experiment Time (minutes)", y = "Proportion initiated feeding") +
+  theme_minimal() + ylim(c(0,1)) + #xlim(c(0,50)) +
+  ggtitle("Initiation of feeding (when bee drank from first tube)") +
+  theme(
+    panel.grid = element_blank(),
+    axis.text = element_text(size = 12),
+    axis.title = element_text(size = 14)
+  )
+
+initiation_plot
+```
+
+Vs initiation of feeding on second tube
+```{r}
+# Create a bee_ID variable that increments for each Round/RPi combination
+filtered_drinking_data <- filtered_drinking_data %>%
+  dplyr::group_by(Round, RPi) %>%              # Group by Round and RPi
+  dplyr::mutate(bee_ID = cur_group_id()) %>%    # Assign a unique ID for each (Round, RPi) combination
+  ungroup()
+```
+
+```{r}
+# Step 2: Get the first feeding time for each bee (first feed)
+first_feeding_time <- filtered_drinking_data %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::arrange(bee_ID, Time_min) %>%
+  dplyr::summarise(start_time = min(Time_min), tube = first(Tube))
+```
+
+```{r}
+# Step 3: Find the first switch to the opposite tube for each bee
+opposite_feeding_time <- filtered_drinking_data %>%
+  dplyr::left_join(first_feeding_time, by = "bee_ID") %>%  # Join to get start_tube for each bee
+  dplyr::filter(Time_min > start_time & Tube != tube) %>%  # Filter for opposite tube after first feed
+  dplyr::group_by(bee_ID) %>%
+  dplyr::summarise(
+    switch_time = min(Time_min),   # Time of the first switch to the opposite tube
+    switch_tube = first(Tube),     # The tube fed on after switching
+   # .groups = 'drop'               # Remove grouping after summarising
+  )
+
+# Step 3: Combine the results (start time + switch time)
+feeding_summary <- first_feeding_time %>%
+  dplyr::left_join(opposite_feeding_time, by = "bee_ID")
+
+switch_timestamps <- feeding_summary$switch_time
+
+# Create a time variable (experiment time from 0 to max feeding time)
+experiment_time_2 <- seq(0, max(switch_timestamps, na.rm = TRUE), length.out = 100)
+# Create binary response variable: 1 if the bee fed at or before that time, 0 if not
+switch_status <- sapply(experiment_time_2, function(t) sum(switch_timestamps <= t) / length(switch_timestamps))
+# Convert into a data frame
+switch_data <- data.frame(experiment_time_2 = experiment_time_2, switch_status = switch_status)
+# Create binary response for each bee at each time point
+feeding_data_long_2 <- expand.grid(experiment_time_2 = experiment_time_2, bee_id = 1:length(switch_timestamps))
+feeding_data_long_2$switch_initiated <- ifelse(feeding_data_long_2$experiment_time_2 >=
+                                              sapply(feeding_data_long_2$bee_id, function(x) switch_timestamps[x]), 1, 0)
+# Group by experiment_time and calculate the average for each time point
+avg_switch_data <- feeding_data_long_2 %>%
+  dplyr::group_by(experiment_time_2) %>%
+  dplyr::summarise(avg_switch_status = mean(switch_initiated, na.rm = TRUE)) %>%
+  ungroup()
+```
+
+```{r}
+switch_plot <- ggplot(feeding_data_long_2, aes(x = experiment_time_2, y = switch_initiated)) +
+  # Plot the individual responses with jitter to avoid overplotting
+  geom_jitter(width = 0.5, height = 0.05, alpha = 0.4, color = "gray") +
+  # Plot the average response
+  geom_line(data = avg_switch_data, aes(x = experiment_time_2, y = avg_switch_status),
+            size = 1) +
+  geom_point(data = avg_switch_data, aes(x = experiment_time_2, y = avg_switch_status),
+             size = 3) +
+  labs(x = "Experiment Time (minutes)", y = "Proportion initiated feeding on the second tube") +
+  theme_minimal() + ylim(c(0,1)) +
+  ggtitle("Initiation of switch") + #(time at which bees that had started feeding first drank from the second tube)") +
+  theme(
+    panel.grid = element_blank(),
+    axis.text = element_text(size = 12),
+    axis.title = element_text(size = 14))
+
+switch_plot
+```
+
+First bouts per bee from both tubes:
+```{r}
+first_opposite_feeding_bout <- filtered_drinking_data %>%
+  dplyr::left_join(first_feeding_time, by = "bee_ID") %>%  # Join to get start_tube for each bee
+  dplyr::filter(Time_min > start_time & Tube != tube) %>%  # Filter for opposite tube after first feed
+  dplyr::group_by(bee_ID) %>%
+  dplyr::filter(Time_min == min(Time_min)) %>%  # Keep only the row with the lowest Time_min per bee_ID
+  dplyr::ungroup()  # Ungroup to avoid unintended grouped behavior later
+
+all_first_bouts <- bind_rows(
+  first_opposite_feeding_bout %>% dplyr::select(-bee_ID, -start_time, -tube),  # Remove the three columns
+  first_bouts)
+
+all_first_bouts$Solution <- factor(all_first_bouts$Solution, levels = c("S", "Q"))
+```
+
+Only those that sampled both tubes:
+```{r}
+all_first_bouts_bothtubes <- all_first_bouts %>%
+  dplyr::group_by(Round, RPi) %>%
+  dplyr::filter(n() > 1)
+```
+
+
+# 11. Population PI trajectories 
+Bin the feeding data and add to the dataframe
+
+```{r}
+bin_width <- 60
+# Create a new column 'time_bin' representing the bin each feeding bout falls into
+filtered_drinking_data_binned <- filtered_drinking_data %>%
+  dplyr::mutate(time_bin = cut(Time_min, breaks = seq(0, max(Time_min, na.rm = TRUE), by = bin_width),
+                        labels = paste(seq(0, max(Time_min, na.rm = TRUE) - bin_width, by = bin_width),
+                                       seq(bin_width, max(Time_min, na.rm = TRUE), by = bin_width),
+                                       sep = "-"),
+                        right = FALSE))
+
+# For each bin, filter and summarize the data
+overall_binned_bout_parameters <- filtered_drinking_data_binned %>%
+  dplyr::group_by(time_bin) %>%
+  dplyr::summarise(
+    bout_count = n(),
+    time_fed = sum(seconds_fed, na.rm = TRUE),
+    n_sips = sum(total_sips),
+    av_sip_freq = mean(sip_frequency, na.rm = TRUE),
+    av_sips_per_bout = n_sips / bout_count,
+    mean_sipping_overall = ifelse(mean(av_vertical_motion, na.rm = TRUE) > 850 | mean(av_vertical_motion, na.rm = TRUE) < -850, 
+                                  NA, 
+                                  mean(av_vertical_motion, na.rm = TRUE)))
+
+
+# Separate time_bin into start and end columns
+overall_binned_bout_parameters <- overall_binned_bout_parameters %>%
+  tidyr::separate(time_bin, into = c("bin_start", "bin_end"), sep = "-", convert = TRUE) %>%
+  dplyr::mutate(bin_midpoint = (bin_start + bin_end) / 2)
+```
+
+Prepare dataframe for binning the feeding data
+```{r}
+# Define the sequence and repetition count
+sequence <- seq(bin_width, 360, by = bin_width)  # Generates bins: 30, 60, ..., 360
+# Number of bees and total time in experiment
+num_bees <- length(first_feeding_timestamps)
+experiment_duration <- 360  # in minutes
+# Calculate the total number of bins (bins in 6 hours with 30-min intervals)
+num_bins <- experiment_duration / bin_width  # 12 bins
+# Create the list with each value repeated for all bees
+bin_list <- rep(sequence, each = num_bees*2)  # Repeat the sequence for each bee
+# Create the bee list for each bee's entry across all bins
+bee_list <- rep(1:num_bees, each = 2, times = num_bins)  # Repeat each bee's ID for each bin
+# Ensure both lists have the same length
+if (length(bin_list) != length(bee_list)) {
+  stop("Length of bin_list and bee_list do not match")
+}
+# Make a dataframe with each bin once for each bee
+binned_pref <- data.frame(min_bin = bin_list, bee = bee_list)
+# Check the output
+#binned_pref[1:50,]
+binned_pref$tube <- rep(c("L", "R"), times = num_bees*2)
+```
+
+Bin the feeding data and add to the dataframe
+```{r}
+binned_pref$min_bin <- as.factor(binned_pref$min_bin)
+
+# Define the bin width and the total time
+total_time <- experiment_duration
+
+# Create start and end points for each bin based on bin_width
+start_bins <- seq(0, total_time - bin_width, by = bin_width)
+end_bins <- seq(bin_width, total_time, by = bin_width)
+
+# Generate labels by combining start and end points
+bin_labels <- paste(start_bins, end_bins, sep = "-")
+
+#bin_labels
+# Display bin labels
+binned_pref$min_bin <- as.factor(binned_pref$min_bin)
+levels(binned_pref$min_bin) <- bin_labels
+
+filtered_drinking_data_binned <- filtered_drinking_data_binned %>% arrange(time_bin)
+filtered_drinking_data_binned <- filtered_drinking_data_binned %>% arrange(RPi)
+filtered_drinking_data_binned <- filtered_drinking_data_binned %>% arrange(Round)
+```
+
+```{r}
+# Summarize total feeding duration per bee, tube, and time bin
+summary_table <- filtered_drinking_data_binned %>%
+  dplyr::group_by(bee_ID, Tube, time_bin) %>%
+  dplyr::summarize(total_seconds_fed = sum(seconds_fed, na.rm = TRUE),
+                   total_sips = sum(total_sips),
+                   average_sipping = mean(av_vertical_motion, na.rm = TRUE),
+                   total_feeds = n())
+
+# Create a complete dataset of all possible combinations
+all_combinations <- expand.grid(
+  bee_ID = unique(filtered_drinking_data_binned$bee_ID),
+  Tube = unique(filtered_drinking_data_binned$Tube),
+  time_bin = unique(filtered_drinking_data_binned$time_bin))
+
+# Merge the summary data with all possible combinations
+summary_table_complete <- all_combinations %>%
+  left_join(summary_table, by = c("bee_ID", "Tube", "time_bin")) %>%
+  replace_na(list(total_seconds_fed = 0))
+```
+
+
+```{r}
+# Join datasets based on bee ID and time bin
+merged_data <- filtered_drinking_data_binned %>%
+  left_join(summary_table_complete, by = c("bee_ID" = "bee_ID", "time_bin" = "time_bin", "Tube" = "Tube"))
+
+merged_data$Total_sips <- merged_data$total_sips.x
+
+# Step 2: Summarize feeding per bee and bin
+feeding_summary <- merged_data %>%
+  dplyr::group_by(time_bin, bee_ID, Tube) %>%
+  dplyr::summarize(total_consumed = sum(seconds_fed, na.rm = TRUE),
+                   total_sips = sum(total_sips.x),
+                   av_vertical_motion = mean(av_vertical_motion, na.rm = TRUE),
+                   total_attempts = n())
+```
+
+
+```{r}
+RPi_and_round_info <- filtered_drinking_data %>%
+  dplyr::select(bee_ID, RPi, Round) %>%
+  distinct()  # Ensure only unique combinations of bee_ID, RPi, and Round
+
+# Step 3: Join the feeding data with RPi and Round information
+feeding_summary <- summary_table_complete %>%
+  left_join(RPi_and_round_info, by = "bee_ID")
+
+# View the resulting dataframe
+head(feeding_summary)
+feeding_summary$RPi <- as.factor(feeding_summary$RPi)
+feeding_summary$Round <- as.factor(feeding_summary$Round)
+ordered_blinds_mapping$RPi <- as.factor(ordered_blinds_mapping$RPi)
+
+# Step 1: Perform a left join to bring the solution information from ordered_blinds_mapping
+feeding_with_solution <- feeding_summary %>%
+  left_join(ordered_blinds_mapping, by = c("Round", "RPi", "Tube"))
+
+# Step 2: Check if the join was successful and ensure that Solution is correctly assigned
+# Step 3: Mutate the new column to reflect the Solution based on Tube
+feeding_with_solution <- feeding_with_solution %>%
+  dplyr::mutate(Solution_for_Tube = ifelse(Tube == "L", Solution,
+                                    ifelse(Tube == "R", Solution, NA)))
+
+# Calculate the midpoint of each time bin (as before)
+feeding_with_solution <- feeding_with_solution %>%
+  dplyr::mutate(midpoint = as.numeric(gsub("([0-9]+)-([0-9]+)", "\\1", time_bin)) +
+           (as.numeric(gsub("([0-9]+)-([0-9]+)", "\\2", time_bin)) -
+              as.numeric(gsub("([0-9]+)-([0-9]+)", "\\1", time_bin))) / 2)
+
+feeding_with_solution <- feeding_with_solution %>% arrange(time_bin)
+feeding_with_solution <- feeding_with_solution %>% arrange(bee_ID)
+
+feeding_with_solution <- feeding_with_solution %>% filter(!is.na(time_bin))
+```
+
+```{r}
+feeding_with_solution$time_bin <- factor(feeding_with_solution$time_bin)
+```
+
+```{r}
+# Aggregate the data by bee_ID, time_bin, and Solution
+aggregated_data_quinine <- feeding_with_solution %>%
+  dplyr::select(bee_ID, time_bin, midpoint, Solution,
+         total_seconds_fed, total_sips, total_feeds) %>%
+  pivot_wider(
+    names_from = Solution,
+    values_from = c(total_seconds_fed, total_sips, total_feeds),
+    values_fill = 0) %>%
+  dplyr::mutate(
+    net_seconds_fed = total_seconds_fed_Q - total_seconds_fed_S,
+    net_sips = total_sips_Q - total_sips_S,
+    net_feeds = total_feeds_Q - total_feeds_S,
+    total_seconds_fed = total_seconds_fed_Q + total_seconds_fed_S,
+    total_sips = total_sips_Q + total_sips_S,
+    total_feeds = total_feeds_Q + total_feeds_S)
+
+aggregated_data_quinine <- feeding_with_solution %>%
+  dplyr::group_by(bee_ID, time_bin, Solution) %>%
+  dplyr::summarise(total_fed = sum(total_seconds_fed), .groups = "drop") %>%
+  pivot_wider(
+    names_from = Solution,
+    values_from = total_fed,
+    values_fill = 0) %>%
+  dplyr::mutate(
+    total_seconds_fed = Q + S,
+    net_consumption = Q - S)
+
+# Calculate the cumulative sum of net consumption for each bee
+cumulative_data_quinine <- aggregated_data_quinine %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::arrange(time_bin) %>%  # Ensure time bins are ordered
+  dplyr::mutate(cumulative_net = cumsum(net_consumption),
+                cumulative_total = cumsum(total_seconds_fed))
+
+# Extract time_bin midpoint for plotting
+cumulative_data_quinine <- cumulative_data_quinine %>%
+  dplyr::mutate(midpoint = as.numeric(str_extract(time_bin, "\\d+$")) - (bin_width/2))
+
+# Add a starting point at (0, 0) for each bee
+start_points_quinine <- cumulative_data_quinine %>%
+  dplyr::group_by(bee_ID) %>%
+  slice_head(n = 1) %>%
+  dplyr::mutate(midpoint = 0, cumulative_net = 0)
+
+# Combine starting points with cumulative data
+plot_data_quinine <- bind_rows(start_points_quinine, cumulative_data_quinine) %>%
+  dplyr::arrange(bee_ID, midpoint)
+
+# Calculate the average cumulative net consumption at each time bin
+average_data_quinine <- plot_data_quinine %>%
+  dplyr::group_by(midpoint) %>%
+  dplyr::summarize(mean_cumulative_net = mean(cumulative_net, na.rm = TRUE))
+```
+
+
+```{r}
+# Create a numeric bee ID variable
+all_drinking_data_cumulative <- all_drinking_data_cumulative %>%
+  dplyr::mutate(bee_ID_numeric = as.integer(factor(paste(RPi, Round, sep = "_"))))
+```
+
+```{r}
+# Calculate preference index for each bee
+preference_trajectories_quinine <- all_drinking_data_cumulative %>%
+  dplyr::arrange(Time_min) %>%  # Ensure data is ordered by time
+  dplyr::mutate(
+    cumulative_Q = cumsum(ifelse(Solution == "Q", duration, 0)),  # Cumulative duration for Q
+    cumulative_S = cumsum(ifelse(Solution == "S", duration, 0)),  # Cumulative duration for S
+    preference_index = (cumulative_Q - cumulative_S) / (cumulative_Q + cumulative_S))
+```
+
+```{r}
+# Add starting point
+# Create a new row with Time_min = 0 and preference_index = 0
+new_row <- tibble(
+  Time_min = 0,
+  preference_index = 0,
+  Round = NA,   # Or assign appropriate values to Round, RPi, Tube, etc.
+  RPi = NA,
+  Tube = NA,
+  Global_bout_number = NA,
+  duration = NA,
+  seconds_fed = NA,
+  Plot_time = NA,
+  Num_time = NA,
+  Video_index = NA,
+  Solution = NA
+)
+
+# Add this row to the existing dataframe
+preference_trajectories_quinine <- bind_rows(new_row, preference_trajectories_quinine)
+
+# Plot preference trajectories for individual bees
+preference_plot_quinine<- ggplot(preference_trajectories_quinine[which(preference_trajectories_quinine$Time_min <= 360),], aes(x = Time_min, y = preference_index)) +
+  geom_line(alpha = 1, size = 1, aes(color = preference_index)) +  # Individual trajectories
+  geom_point(size = 0.1, alpha = 1, aes(color = preference_index)) +
+  geom_hline(yintercept = 0, color = "grey", size = 0.8) +  # Baseline at y=0
+  scale_y_continuous(limits = c(-1, 1)) +
+  scale_x_continuous(
+    breaks = seq(0, 360, by = 60),
+    labels = function(x) x / 60  # Divide y-values by 60
+) + 
+  scale_color_gradient2(
+    low = "#D73027",   # Red
+    mid = "white",     # Neutral
+    high = "#1A9850",  # Green
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "PI"
+  ) +
+  labs(
+    title = "Quinine cumulative PI, by duration",
+    x = "Time (hours)",
+    y = "Cumulative preference index (Q - S) / (Q + S)",
+    color = "Bee ID"
+  ) +
+  theme_minimal(base_size = 14) + 
+  theme(
+    legend.position = "none",
+    axis.title = element_text(size = 10),
+    axis.title.x = element_text(size = 10), 
+    axis.title.y = element_text(size = 10), 
+    axis.text.x = element_text(size = 10),
+    axis.text.y = element_text(size = 10),
+    panel.background = element_rect(fill = NA, color = NA), 
+    plot.background = element_rect(fill = NA, color = NA), 
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 14, face = "bold"))
+
+preference_plot_quinine
+```
+
+With line at the beginning
+```{r}
+#Generate manual segments
+n_steps <- 100
+manual_segment <- tibble(
+  Time_min = seq(0, preference_trajectories_quinine[2,]$Time_min, length.out = n_steps),
+  preference_index = seq(0, preference_trajectories_quinine[2,]$preference_index, length.out = n_steps))
+# Plot original data
+p_duration <- ggplot(preference_trajectories_quinine[which(preference_trajectories_quinine$Time_min <= 360 & preference_trajectories_quinine$Time_min!=0),] %>%
+            filter(Time_min >= preference_trajectories_quinine[2,]$Time_min),
+            aes(x = Time_min, y = preference_index, group = 1)) +
+  geom_path(aes(color = preference_index), linewidth = 1) +
+  geom_path(data = manual_segment, aes(x = Time_min, y = preference_index, color = preference_index), linewidth = 1) + 
+  scale_color_gradient2(
+    low = "#D73027",  
+    mid = "white",    
+    high = "#1A9850", 
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "PI") +
+  labs(title = "Quinine cumulative PI, by duration",
+    x = "Time (hours)",
+    y = "Cumulative preference index (Q - S) / (Q + S)",
+    color = "Bee ID") +
+  scale_y_continuous(limits = c(-1, 1)) +
+  scale_x_continuous(
+    breaks = seq(0, 1440, by = 240),
+    labels = function(x) x / 60) +
+  labs(
+    x = "Time in experiment (hours)",
+    y = "Cumulative population-level PI (by duration)") +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "none",
+    axis.title = element_text(size = 10),
+    axis.text = element_text(size = 10),
+    panel.background = element_rect(fill = NA, color = NA),
+    plot.background = element_rect(fill = NA, color = NA),
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 14, face = "bold"))
+
+p_duration
+```
+
+By sips:
+```{r}
+# Calculate preference index for each bee
+preference_trajectories_quinine <- all_drinking_data_cumulative %>%
+  dplyr::arrange(Time_min) %>%  # Ensure data is ordered by time
+  dplyr::mutate(
+    cumulative_Q = cumsum(ifelse(Solution == "Q", total_sips, 0)), 
+    cumulative_S = cumsum(ifelse(Solution == "S", total_sips, 0)),
+    preference_index = (cumulative_Q - cumulative_S) / (cumulative_Q + cumulative_S))
+```
+
+```{r}
+# Add starting point
+# Create a new row with Time_min = 0 and preference_index = 0
+new_row <- tibble(
+  Time_min = 0,
+  preference_index = 0,
+  Round = NA,   # Or assign appropriate values to Round, RPi, Tube, etc.
+  RPi = NA,
+  Tube = NA,
+  Global_bout_number = NA,
+  duration = NA,
+  seconds_fed = NA,
+  Plot_time = NA,
+  Num_time = NA,
+  Video_index = NA,
+  Solution = NA)
+
+# Add this row to the existing dataframe
+preference_trajectories_quinine <- bind_rows(new_row, preference_trajectories_quinine)
+
+# Plot preference trajectories for individual bees
+preference_plot_quinine<- ggplot(preference_trajectories_quinine[which(preference_trajectories_quinine$Time_min <= 360),], aes(x = Time_min, y = preference_index)) +
+  geom_line(alpha = 1, size = 1, aes(color = preference_index)) +  # Individual trajectories
+  geom_point(size = 0.1, alpha = 1, aes(color = preference_index)) +
+  geom_hline(yintercept = 0, color = "grey", size = 0.8) +  # Baseline at y=0
+  scale_y_continuous(limits = c(-1, 1)) +
+  scale_x_continuous(
+    breaks = seq(0, 360, by = 60),
+    labels = function(x) x / 60) + 
+  scale_color_gradient2(
+    low = "#D73027", 
+    mid = "white",    
+    high = "#1A9850", 
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "PI") +
+  labs(
+    title = "Quinine cumulative PI, by sips",
+    x = "Time (hours)",
+    y = "Cumulative preference index (Q - S) / (Q + S)",
+    color = "Bee ID") +
+  theme_minimal(base_size = 14) + 
+  theme(
+    legend.position = "none",
+    axis.title = element_text(size = 10),
+    axis.title.x = element_text(size = 10),  # x axis label size
+    axis.title.y = element_text(size = 10),  # y axis label size
+    axis.text.x = element_text(size = 10),
+    axis.text.y = element_text(size = 10),
+    panel.background = element_rect(fill = NA, color = NA),  # Transparent panel background
+    plot.background = element_rect(fill = NA, color = NA),    # Transparent plot background
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 14, face = "bold"))
+
+preference_plot_quinine
+```
+
+```{r}
+#Generate manual segments
+n_steps <- 100
+manual_segment <- tibble(
+  Time_min = seq(0, preference_trajectories_quinine[2,]$Time_min, length.out = n_steps),
+  preference_index = seq(0, preference_trajectories_quinine[2,]$preference_index, length.out = n_steps))
+# Plot original data
+p_sips <- ggplot(preference_trajectories_quinine[which(preference_trajectories_quinine$Time_min <= 360 & preference_trajectories_quinine$Time_min!=0),] %>%
+            filter(Time_min >= preference_trajectories_quinine[2,]$Time_min),
+            aes(x = Time_min, y = preference_index, group = 1)) +
+  geom_path(aes(color = preference_index), linewidth = 1) +
+  # Add the interpolated gradient line from 0 to -1
+  geom_path(data = manual_segment, aes(x = Time_min, y = preference_index, color = preference_index), linewidth = 1) + 
+  scale_color_gradient2(
+    low = "#D73027",  
+    mid = "white",    
+    high = "#1A9850", 
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "PI") +
+  scale_y_continuous(limits = c(-1, 1)) +
+  scale_x_continuous(
+    breaks = seq(0, 1440, by = 240),
+    labels = function(x) x / 60) +
+  labs(
+    x = "Time in experiment (hours)",
+    y = "Cumulative population-level PI (by sips)") +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "none",
+    axis.title = element_text(size = 10),
+    axis.text = element_text(size = 10),
+    panel.background = element_rect(fill = NA, color = NA),
+    plot.background = element_rect(fill = NA, color = NA),
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 14, face = "bold"))
+
+p_sips
+```
+
+# 12. Other behaviours 
+
+## First bout duration (by solution)
+```{r}
+bout_summary_table <- filtered_drinking_data %>%
+  dplyr::group_by(bee_ID, Solution) %>%  # Group by bee ID and solution type
+  dplyr::summarise(n_bouts = n(),
+                   sum_duration = sum(duration),
+                   sum_sips = sum(total_sips),
+                   sip_rate = mean(av_vertical_motion),
+                   .groups = "drop")  # Count number of bouts
+
+bout_summary_table <- bout_summary_table %>%
+  dplyr::group_by(Solution) %>%
+  dplyr::mutate(
+    Q1_siprate = quantile(sip_rate, 0.25, na.rm = TRUE),
+    Q3_siprate = quantile(sip_rate, 0.75, na.rm = TRUE),
+    IQR_siprate = Q3_siprate - Q1_siprate,
+    is_outlier_siprate = sip_rate < (Q1_siprate - 1.5 * IQR_siprate) |
+                          sip_rate > (Q3_siprate + 1.5 * IQR_siprate)) %>% ungroup()
+bout_summary_table$Solution <- factor(bout_summary_table$Solution, levels = c("S", "Q"))
+```
+
+```{r}
+all_firstbouts_duration <- 
+  ggplot(all_first_bouts, aes(x = Solution, y = seconds_fed, fill = Solution)) +
+  geom_jitter(width = 0.02, size = 1.2, alpha = 0.5, aes(color = Solution)) +  # Add jittered points
+  theme_minimal() +
+  scale_fill_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  scale_color_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  geom_boxplot(width = 0.2, alpha = 0.2, outlier.size = 0) + 
+  stat_summary(fun = mean, geom = "point", shape = 21, size = 3) +  # Mean as a black dot
+  labs(
+    x = "",
+    y = "First bout duration (s)"
+  ) + 
+  scale_x_discrete(labels = c("S" = "Sucrose", "Q" = "Sucrose + 10μM quinine")) +  # Rename x-axis labels
+ # scale_fill_manual(values = "#820427") +
+  theme(
+    axis.title = element_text(size = 0),
+    axis.title.x = element_text(size = 10),  # Align y-axis titles by removing x-axis title
+    axis.title.y = element_text(size = 10),  # y axis label size
+    axis.text.x = element_text(size = 10),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.minor.y = element_blank(),
+    axis.text.y = element_text(size = 10),
+    legend.position = "none",
+    panel.background = element_rect(fill = NA, color = NA),  # Transparent panel background
+    plot.background = element_rect(fill = NA, color = NA),    # Transparent plot background
+    plot.title = element_text(size = 0, face = "bold")
+  ) + 
+  geom_hline(yintercept = 0, color = "grey", size = 0.8) # Baseline at y=0
+
+all_firstbouts_duration
+```
+
+Stats
+```{r}
+all_first_bouts <- all_first_bouts %>%
+  dplyr::mutate(bee_ID = paste(Round, RPi, sep = "_"))
+
+fbd_mod2 <- glmmTMB(seconds_fed ~ Solution + (1|bee_ID), family = Gamma(link = "log"), dispformula = ~Solution, data = all_first_bouts)
+
+summary(fbd_mod2)
+simres <- simulateResiduals(fbd_mod2)
+plot(simres)
+testDispersion(simres)
+testZeroInflation(simres)
+
+emmeans(fbd_mod2, ~ Solution, type = "response")
+confint(pairs(emmeans(fbd_mod2, ~ Solution, type = "response"), adjust = "none"))
+```
+
+
+*3b. Average bout duration by solution*
+```{r}
+head(filtered_drinking_data)
+
+bout_summary_table2<- filtered_drinking_data %>%
+  dplyr::mutate(bee_ID_rr = paste(Round, RPi, sep = "_"))
+bout_summary_table2$bee_ID_rr <- as.factor(bout_summary_table2$bee_ID_rr)
+
+bout_summary_table2 <- bout_summary_table2 %>%
+  dplyr::group_by(bee_ID_rr, Solution) %>%  # Group by bee ID and solution type
+  dplyr::summarise(n_bouts = n(),
+                   total_seconds_fed = sum(seconds_fed),
+                   .groups = "drop")  # Count number of bouts
+bout_summary_table2$av_bout_duration <- bout_summary_table2$total_seconds_fed / bout_summary_table2$n_bouts
+
+bout_summary_table2 <- bout_summary_table2 %>%
+  complete(bee_ID_rr, Solution = c("Q", "S"), fill = list(n_bouts = 0, total_seconds_fed = 0))
+
+bout_summary_table2$av_bout_duration <- replace_na(bout_summary_table2$av_bout_duration, 0)
+bout_summary_table2$Solution <- factor(bout_summary_table2$Solution, levels = c("S", "Q"))
+```
+
+```{r}
+# Create base plot
+p3 <- ggplot(bout_summary_table2, aes(x = Solution, y = av_bout_duration)) +
+  geom_boxplot(outlier.shape = NA)  # suppress outlier plotting for now
+# Extract outlier data from boxplot using ggplot_build
+gg_data <- ggplot_build(p3)
+outlier_y <- unlist(gg_data$data[[1]]$outliers)  # y-values of outliers
+# Filter your main data for jittering to exclude those outlier y-values
+data_no_outliers <- bout_summary_table2 %>%
+  dplyr::filter(!(av_bout_duration %in% outlier_y))
+```
+
+```{r}
+quinine_boutdurationbysolution_bp <- 
+  ggplot(bout_summary_table2, aes(x = Solution, y = av_bout_duration, fill = Solution)) +
+ # geom_violin(alpha = 0.2, width = 1) +  # Make boxplots transparent
+  geom_jitter(data = data_no_outliers, width = 0.02, size = 1.2, alpha = 0.6, aes(color = Solution)) + 
+  #geom_jitter(width = 0.02, size = 1.2, alpha = 0.5, aes(color = Solution)) +  # Add jittered points
+  theme_minimal() +
+  scale_fill_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  scale_color_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  geom_boxplot(width = 0.1, alpha = 0.2) + 
+  stat_summary(fun = mean, geom = "point", size = 3, aes(color = Solution)) +  # Mean as dot
+  labs(
+    x = "",
+    y = "Average bout duration (s)"
+  ) + 
+  scale_x_discrete(labels = c("S" = "Sucrose", "Q" = "Sucrose + 10μM quinine")) +  # Rename x-axis labels
+ # scale_fill_manual(values = "#820427") +
+  theme(
+    axis.title = element_text(size = 0),
+    axis.title.x = element_text(size = 10),  # Align y-axis titles by removing x-axis title
+    axis.title.y = element_text(size = 10),  # y axis label size
+    axis.text.x = element_text(size = 10),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.minor.y = element_blank(),
+    axis.text.y = element_text(size = 10),
+    legend.position = "none",
+    panel.background = element_rect(fill = NA, color = NA),  # Transparent panel background
+    plot.background = element_rect(fill = NA, color = NA),    # Transparent plot background
+    plot.title = element_text(size = 0, face = "bold")
+  ) + #ylim(c(0,100)) +
+  geom_hline(yintercept = 0, color = "grey", size = 0.8) # Baseline at y=0
+
+quinine_boutdurationbysolution_bp
+```
+
+```{r}
+duration_summary_table <- filtered_drinking_data %>%
+  group_by(bee_ID, Solution) %>%  # Group by bee ID and solution type
+  dplyr::summarise(cumulative_duration = sum(seconds_fed),
+                   number_bouts = n(),
+                   .groups = "drop")  # Count number of bouts
+duration_summary_table$av_duration <- duration_summary_table$cumulative_duration / duration_summary_table$number_bouts
+
+duration_summary_table <- duration_summary_table %>%
+  dplyr::group_by(Solution) %>%
+  dplyr::mutate(
+    Q1 = quantile(av_duration, 0.25, na.rm = TRUE),
+    Q3 = quantile(av_duration, 0.75, na.rm = TRUE),
+    IQR = Q3 - Q1,
+    is_outlier = av_duration < (Q1 - 1.5 * IQR) |
+                          av_duration > (Q3 + 1.5 * IQR)) %>% ungroup()
+
+duration_summary_table$Solution <- factor(duration_summary_table$Solution, levels = c("S", "Q"))
+
+
+hist(duration_summary_table[which(duration_summary_table$Solution=="Q"),]$av_duration)
+
+av_bout_lmer <- lmer(log(av_duration) ~ Solution + (1|bee_ID), data = duration_summary_table)
+
+summary(av_bout_lmer)
+anova(av_bout_lmer)
+car::Anova(av_bout_lmer)
+simres <- simulateResiduals(av_bout_lmer)
+plot(simres)
+testDispersion(simres)
+testZeroInflation(simres)
+
+emm <- emmeans(av_bout_lmer, ~ Solution, type = "response")
+pairs(emm, adjust = "none")
+emmeans(av_bout_lmer, ~ Solution, type = "response")
+confint(pairs(emm, adjust = "none"))
+```
+
+
+*Sips per feeding bout*
+```{r}
+bout_summary_table3 <- filtered_drinking_data %>%
+  dplyr::mutate(bee_ID_rr = paste(Round, RPi, sep = "_"))
+bout_summary_table3$bee_ID_rr <- as.factor(bout_summary_table3$bee_ID_rr)
+
+bout_summary_table3 <- bout_summary_table3 %>%
+  dplyr::group_by(bee_ID_rr, Solution) %>%  # Group by bee ID and solution type
+  dplyr::summarise(n_bouts = n(),
+                   total_seconds_fed = sum(seconds_fed),
+                   total_sips = sum(total_sips),
+                   .groups = "drop")  # Count number of bouts
+bout_summary_table3$av_sipsperbout <- bout_summary_table3$total_sips / bout_summary_table3$n_bouts
+
+bout_summary_table3 <- bout_summary_table3 %>%
+  complete(bee_ID_rr, Solution = c("Q", "S"), fill = list(n_bouts = 0, total_seconds_fed = 0, total_sips = 0))
+
+bout_summary_table3$av_sipsperbout <- replace_na(bout_summary_table3$av_sipsperbout, 0)
+bout_summary_table3$Solution <- factor(bout_summary_table3$Solution, levels = c("S", "Q"))
+```
+
+```{r}
+# Create base plot
+p4 <- ggplot(bout_summary_table3, aes(x = Solution, y = av_sipsperbout)) +
+  geom_boxplot(outlier.shape = NA)  
+# Extract outlier data from boxplot using ggplot_build
+gg_data <- ggplot_build(p4)
+outlier_y <- unlist(gg_data$data[[1]]$outliers) 
+data_no_outliers <- bout_summary_table3 %>%
+  dplyr::filter(!(av_sipsperbout %in% outlier_y))
+```
+
+```{r}
+quinine_sipsperbout_bp <- 
+  ggplot(bout_summary_table3, aes(x = Solution, y = av_sipsperbout, fill = Solution)) +
+  geom_jitter(data = data_no_outliers, width = 0.02, size = 1.2, alpha = 0.6, aes(color = Solution)) + 
+  theme_minimal() +
+  scale_fill_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  scale_color_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  geom_boxplot(width = 0.1, alpha = 0.2) + 
+  stat_summary(fun = mean, geom = "point", size = 3, aes(color = Solution)) +  # Mean as dot
+  labs(x = "",
+    y = "Mean sips per bout") + 
+  scale_x_discrete(labels = c("S" = "Sucrose", "Q" = "Sucrose + 10μM quinine")) + 
+  theme(axis.title = element_text(size = 0),
+    axis.title.x = element_text(size = 10),  # Align y-axis titles by removing x-axis title
+    axis.title.y = element_text(size = 10),  # y axis label size
+    axis.text.x = element_text(size = 10),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.minor.y = element_blank(),
+    axis.text.y = element_text(size = 10),
+    legend.position = "none",
+    panel.background = element_rect(fill = NA, color = NA),  # Transparent panel background
+    plot.background = element_rect(fill = NA, color = NA),    # Transparent plot background
+    plot.title = element_text(size = 0, face = "bold")) + 
+  geom_hline(yintercept = 0, color = "grey", size = 0.8) # Baseline at y=0
+
+quinine_sipsperbout_bp
+```
+
+
+Stats
+```{r}
+mod <- glmmTMB(
+  av_sipsperbout ~ Solution + (1|bee_ID_rr),
+  family = tweedie(link = "log"),
+  data = bout_summary_table3)
+
+simulationOutput <- simulateResiduals(mod)
+plot(simulationOutput)
+emmeans(mod, ~ Solution, type = "response")
+pairs(emmeans(mod, ~ Solution, type = "response"), adjust = "none", type = "response")
+confint(pairs(emmeans(mod, ~ Solution, type = "response"), adjust = "none"))
+
+```
+
+*Sip speed by solution*
+```{r}
+head(average_velocities)
+
+velocity_summary_table2 <- average_velocities %>%
+  dplyr::group_by(Round, RPi, Solution) %>%  # Group by bee ID and solution type
+  dplyr::summarise(n_bouts = n(),
+                   total_seconds_fed = sum(duration_secs),
+                   average_vertical_motion = mean(av_vertical_motion, na.rm = TRUE),
+                   .groups = "drop") 
+
+
+velocity_summary_table2 <- velocity_summary_table2 %>%
+  complete(Round, RPi, Solution = c("Q", "S"), fill = list(n_bouts = 0, total_seconds_fed = 0, average_vertical_motion=0))
+
+bout_summary_table2$av_bout_duration <- replace_na(bout_summary_table2$av_bout_duration, 0)
+velocity_summary_table2$Solution <- factor(velocity_summary_table2$Solution, levels = c("S", "Q"))
+
+```
+
+```{r}
+# Create base plot
+p6 <- ggplot(velocity_summary_table2[which(velocity_summary_table2$average_vertical_motion>0),], aes(x = Solution, y = average_vertical_motion)) +
+  geom_boxplot(outlier.shape = NA)
+gg_data <- ggplot_build(p6)
+outlier_y <- unlist(gg_data$data[[1]]$outliers) 
+data_no_outliers <- velocity_summary_table2[which(velocity_summary_table2$average_vertical_motion>0),] %>%
+  dplyr::filter(!(average_vertical_motion %in% outlier_y))
+```
+
+```{r}
+mean_verticalmotion <- 
+  ggplot(velocity_summary_table2[which(velocity_summary_table2$average_vertical_motion>0),], aes(x = Solution, y = average_vertical_motion, fill = Solution)) +
+  geom_jitter(data = data_no_outliers, width = 0.02, size = 1.2, alpha = 0.6, aes(color = Solution)) +
+  theme_minimal() +
+  scale_fill_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  scale_color_manual(values = c("S" = "#5dade2", "Q" = "#820427")) +
+  geom_boxplot(width = 0.1, alpha = 0.2) + 
+  stat_summary(fun = mean, geom = "point", size = 3, aes(color = Solution)) + 
+  labs(
+    x = "",
+    y = "Sip rate (mean |Δy| of glossa across bouts, px)") + 
+  scale_x_discrete(labels = c("S" = "Sucrose", "Q" = "Sucrose + 10μM quinine")) + 
+  theme(
+    axis.title = element_text(size = 0),
+    axis.title.x = element_text(size = 10), 
+    axis.title.y = element_text(size = 9),  
+    axis.text.x = element_text(size = 10),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.minor.y = element_blank(),
+    axis.text.y = element_text(size = 10),
+    legend.position = "none",
+    panel.background = element_rect(fill = NA, color = NA),  
+    plot.background = element_rect(fill = NA, color = NA),   
+    plot.title = element_text(size = 0, face = "bold")) + 
+  geom_hline(yintercept = 0, color = "grey", size = 0.8)
+
+mean_verticalmotion
+```
+
+```{r}
+hist(bout_summary_table$sip_rate)
+
+library(lmerTest)
+
+prob_mvt_mod <- lmer(sip_rate ~ Solution + (1|bee_ID), data = bout_summary_table) 
+summary(prob_mvt_mod)
+anova(prob_mvt_mod)
+car::Anova(prob_mvt_mod)
+
+simres <- simulateResiduals(prob_mvt_mod)
+plot(simres)
+testDispersion(simres)
+testZeroInflation(simres)
+
+emm <- emmeans(prob_mvt_mod, ~ Solution, type = "response")
+emm
+pairs(emm, adjust = "none")
+confint(pairs(emm, adjust = "none"))
+```
+
+
+# 13. Individual preference trajectories 
+
+```{r}
+aggregated_data_quinine <- feeding_with_solution %>%
+  dplyr::group_by(bee_ID, time_bin, Solution) %>%
+  dplyr::summarize(
+    total_fed = sum(total_seconds_fed, na.rm = TRUE),
+    .groups = "drop") %>%
+  pivot_wider(
+    names_from = Solution,
+    values_from = total_fed,
+    values_fill = 0) %>%
+  dplyr::mutate(
+    net_consumption = Q - S,
+    total_consumption = Q + S)
+
+# Calculate the cumulative sum of net consumption for each bee
+cumulative_data_quinine <- aggregated_data_quinine %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::arrange(time_bin) %>%  # Ensure time bins are ordered
+  dplyr::mutate(cumulative_net = cumsum(net_consumption),
+                cumulative_total = cumsum(total_consumption),
+                cumulative_Q = cumsum(Q)) %>%
+  dplyr::arrange(bee_ID)
+
+# Extract time_bin midpoint for plotting
+cumulative_data_quinine <- cumulative_data_quinine %>%
+  dplyr::mutate(midpoint = as.numeric(str_extract(time_bin, "\\d+$")) - (bin_width/2))
+
+# Add a starting point at (0, 0) for each bee
+start_points_quinine <- cumulative_data_quinine %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::slice_head(n = 1) %>%
+  dplyr::mutate(midpoint = 0, cumulative_net = 0, cumulative_total = 0, cumulative_Q = 0, total_consumption = 0)
+
+# Combine starting points with cumulative data
+plot_data_quinine <- bind_rows(start_points_quinine, cumulative_data_quinine) %>%
+  dplyr::arrange(bee_ID, midpoint)
+
+plot_data_quinine$Q_proportion <- plot_data_quinine$cumulative_Q / plot_data_quinine$cumulative_total
+plot_data_quinine[is.na(plot_data_quinine$Q_proportion),]$Q_proportion <- 0
+
+# Calculate the average cumulative net consumption at each time bin
+average_data_quinine <- plot_data_quinine %>%#plot_data_quinine[which(plot_data_quinine$bee_ID != 9 & plot_data_quinine$bee_ID != 31),] %>%
+  dplyr::group_by(midpoint) %>%
+  dplyr::summarize(mean_cumulative_net = mean(cumulative_net, na.rm = TRUE),
+                   mean_cumulative_total = mean(cumulative_total, na.rm = TRUE),
+                   Q_proportion = mean(Q_proportion, na.rm = TRUE))
+```
+
+With manual colour segments
+```{r}
+#Generate manual segments
+n_steps <- 100
+to_replace_abs <- plot_data_quinine[which(plot_data_quinine$midpoint == "30"),]
+
+# Split the string by the hyphen
+split_time <- strsplit(as.character(to_replace_abs$time_bin), "-")[[1]]
+
+# Reference each number
+start_time <- as.numeric(split_time[1])  # 0
+end_time <- as.numeric(split_time[2])    # 60
+
+# Create a vector for bee_ID that repeats 1 to 33, each repeated for n_steps times
+bee_ID_repeated_abs <- rep(1:(nrow(to_replace_abs)/2), each = n_steps)
+
+# Filter the row where midpoint is 30, for each bee_ID
+preference_index_values <- to_replace_abs %>%
+  dplyr::filter(midpoint == 30) %>%
+  dplyr::pull(cumulative_net)
+
+# Create the manual_segments tibble
+manual_segments_abs <- tibble(
+  bee_ID = rep(unique(to_replace_abs$bee_ID), each = n_steps),  # Repeat bee_ID 33 times, once for each value
+  midpoint = rep(seq(0, 30, length.out = n_steps), times = (nrow(to_replace_abs))),
+  cumulative_net = unlist(lapply(preference_index_values, function(x) seq(0, x, length.out = n_steps))))  # Generate sequence for each bee_ID
+```
+
+With gradient colour for big jumps
+```{r}
+threshold <- 10
+
+# Filter out midpoint == 0 and then compare each row to the previous one within each bee_ID
+jumps <- plot_data_quinine %>%
+  dplyr::filter(midpoint != 0) %>%
+  dplyr::arrange(bee_ID, midpoint) %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::mutate(
+    prev_value = lag(cumulative_net),
+    delta = cumulative_net - prev_value
+  ) %>%
+  filter(!is.na(delta), abs(delta) > threshold)  # keep rows where the change exceeds the threshold
+
+
+# Create interpolated segments for each jump
+manual_segments_ <- jumps %>%
+  dplyr::mutate(
+    start_midpoint = midpoint - 60,
+    start_value = prev_value,
+    end_value = cumulative_net
+  ) %>%
+  pmap_dfr(function(bee_ID, midpoint, start_midpoint, start_value, end_value, ...) {
+    tibble(
+      bee_ID = bee_ID,
+      midpoint = seq(start_midpoint, midpoint, length.out = n_steps),
+      cumulative_net = seq(start_value, end_value, length.out = n_steps)
+    )
+  })
+```
+
+```{r}
+quinine_indiv_plot_segments <- ggplot(plot_data_quinine, aes(x = midpoint, y = cumulative_net, group = bee_ID)) +
+  geom_line(size = 0.8, alpha = 1, aes(color = cumulative_net)) + 
+geom_line(
+  data = manual_segments_abs,
+  aes(x = midpoint, y = cumulative_net, group = bee_ID, color = cumulative_net, alpha = 1),
+  inherit.aes = FALSE,
+  size = 0.8) + geom_line(data = manual_segments_,
+  aes(x = midpoint, y = cumulative_net, group = bee_ID, color = cumulative_net, alpha = 1),
+  inherit.aes = FALSE,
+  size = 0.8) +
+  geom_hline(yintercept = 0, color = "black") +
+  theme_minimal(base_size = 14) +
+  scale_x_continuous(
+    breaks = seq(0, 360, by = 60),
+    labels = function(x) x / 60) +  scale_color_gradient2(
+    low = "#5dade2",  
+    mid = "white",    
+    high = "#800020", 
+    midpoint = 0,
+    limits = c(-320, 320),
+    name = "PI"
+  ) + 
+  theme(
+    strip.background = element_rect(fill = "gray80", color = NA),
+    strip.text = element_text(size = 14, face = "bold"),
+    axis.title = element_text(size = 12),
+    axis.text = element_text(size = 12),
+    legend.position = "none", 
+    panel.background = element_rect(fill = NA, color = NA),
+    plot.background = element_rect(fill = NA, color = NA), 
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold")
+  ) +
+  labs(
+    title = "Cumulative net consumption of focal sucrose over time",
+    x = "Time (h)",
+    y = "Cumulative net consumption (Q - S)",
+  )  +  geom_smooth(data = average_data_quinine, aes(x = midpoint, y = mean_cumulative_net),
+              inherit.aes = FALSE, method = "loess", lty = "dashed", color = "#800020", fill = "gray70", alpha = 0.4, se = FALSE)
+
+quinine_indiv_plot_segments
+```
+
+
+## Normalised for amount consumed
+```{r}
+plot_data_quinine <- plot_data_quinine %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::mutate(final_cumulative_total = last(cumulative_total)) %>%
+  ungroup()
+
+plot_data_quinine$cumulative_net_normalised <- plot_data_quinine$cumulative_net / plot_data_quinine$final_cumulative_total 
+plot_data_quinine$cumulative_net_normalised_cont <- plot_data_quinine$cumulative_net / plot_data_quinine$cumulative_total 
+
+plot_data_quinine$cumulative_net_normalised_cont <- plot_data_quinine$cumulative_net / plot_data_quinine$cumulative_total
+
+#Replace NAs in cumulative_net_normalised_cont with 0s
+plot_data_quinine$cumulative_net_normalised_cont[is.na(plot_data_quinine$cumulative_net_normalised_cont)] <- 0
+```
+
+Continuous colour at start
+```{r}
+#Generate manual segments
+n_steps <- 100
+to_replace_norm <- plot_data_quinine[which(plot_data_quinine$midpoint == "30"),]
+
+# Split the string by the hyphen
+split_time <- strsplit(as.character(to_replace_norm$time_bin), "-")[[1]]
+
+# Reference each number
+start_time <- as.numeric(split_time[1])  # 0
+end_time <- as.numeric(split_time[2])    # 60
+
+# Create a vector for bee_ID that repeats 1 to 33, each repeated for n_steps times
+bee_ID_repeated_norm <- rep(1:(nrow(to_replace_norm)/2), each = n_steps)
+
+preference_index_values <- to_replace_norm %>%
+  dplyr::filter(midpoint == 30) %>%
+  dplyr::pull(cumulative_net_normalised)
+
+# Create the manual_segments tibble
+manual_segments_norm <- tibble(
+  bee_ID = rep(unique(to_replace_norm$bee_ID), each = n_steps),  # Repeat bee_ID 33 times, once for each value
+  midpoint = rep(seq(0, 30, length.out = n_steps), times = (nrow(to_replace_norm))),
+  cumulative_net_normalised = unlist(lapply(preference_index_values, function(x) seq(0, x, length.out = n_steps))))  # Generate sequence for each bee_ID
+```
+
+With gradient colour for big jumps
+```{r}
+threshold <- 0.1
+
+# Filter out midpoint == 0 and then compare each row to the previous one within each bee_ID
+jumps <- plot_data_quinine %>%
+  dplyr::filter(midpoint != 0) %>%
+  dplyr::arrange(bee_ID, midpoint) %>%
+  dplyr::group_by(bee_ID) %>%
+  dplyr::mutate(
+    prev_value = lag(cumulative_net_normalised),
+    delta = cumulative_net_normalised - prev_value
+  ) %>%
+  filter(!is.na(delta), abs(delta) > threshold)  # keep rows where the change exceeds the threshold
+
+
+# Create interpolated segments for each jump
+manual_segments_norm_ <- jumps %>%
+  dplyr::mutate(
+    start_midpoint = midpoint - 60,
+    start_value = prev_value,
+    end_value = cumulative_net_normalised
+  ) %>%
+  pmap_dfr(function(bee_ID, midpoint, start_midpoint, start_value, end_value, ...) {
+    tibble(
+      bee_ID = bee_ID,
+      midpoint = seq(start_midpoint, midpoint, length.out = n_steps),
+      cumulative_net_normalised = seq(start_value, end_value, length.out = n_steps)
+    )
+  })
+
+average_data_quinine <- average_data_quinine %>%
+  dplyr::mutate(Q_norm = ifelse(midpoint == 0, 0,
+                         mean_cumulative_net / mean_cumulative_total)) #Replace NA with 0 so that average line will be plotted
+```
+
+```{r}
+quinine_indiv_plot_segments_norm <- ggplot(plot_data_quinine, aes(x = midpoint, y = cumulative_net_normalised, group = bee_ID)) +
+  geom_line(size = 0.8, alpha = 1, aes(color = cumulative_net_normalised)) + 
+geom_line(
+  data = manual_segments_norm,
+  aes(x = midpoint, y = cumulative_net_normalised, group = bee_ID, color = cumulative_net_normalised, alpha = 1),
+  inherit.aes = FALSE,
+  size = 0.8) + geom_line(data = manual_segments_norm_,
+  aes(x = midpoint, y = cumulative_net_normalised, group = bee_ID, color = cumulative_net_normalised, alpha = 1),
+  inherit.aes = FALSE,
+  size = 0.8) +
+  geom_hline(yintercept = 0, color = "black") +
+  theme_minimal(base_size = 14) +
+  scale_x_continuous(
+    breaks = seq(0, 360, by = 60),
+    labels = function(x) x / 60) +   scale_color_gradient2(
+    low = "#5dade2",  
+    mid = "white",     
+    high = "#800020",  
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "PI") + 
+  theme(
+    strip.background = element_rect(fill = "gray80", color = NA),
+    strip.text = element_text(size = 14, face = "bold"),
+    axis.title = element_text(size = 12),
+    axis.text = element_text(size = 12),
+    legend.position = "none", 
+    panel.background = element_rect(fill = NA, color = NA), 
+    plot.background = element_rect(fill = NA, color = NA),
+    panel.border = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    plot.title = element_text(size = 0, face = "bold")
+  ) + labs(
+    title = "Cumulative net consumption of focal sucrose over time",
+    x = "Time (h)",
+    y = "Cumulative net consumption (Q - S)",
+  )  +  geom_line(data = average_data_quinine, aes(x = midpoint, y = Q_norm),
+              inherit.aes = FALSE, method = "loess", lty = "dashed", color = "#800020", fill = "gray70", alpha = 1, se = FALSE)
+
+
+quinine_indiv_plot_segments_norm
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+#
+#
